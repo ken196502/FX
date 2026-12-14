@@ -11,8 +11,8 @@ main.py - FX 汇率邮件发送入口
     uv run fxmail --sftp-tree 20261009 --sftp-depth 2
     uv run fxmail --upload-sftp 20261009 --force  # 强制覆盖 SFTP 所有同名文件
     uv run fxmail --date 20261009 --force-base-rate  # 只覆盖 SFTP 上的 base_rate
-    uv run fxrate-update              # 单独更新利率+上传 SFTP+每次发完成播报
-    uv run fxrate-update -d 20261009 --force  # 指定日期、强制生成并上传
+    uv run baserate-update            # 单独更新利率+上传 SFTP+每次发完成播报
+    uv run baserate-update -d 20261009 --force  # 指定日期、强制生成并上传
 
 日志：
     运行日志同时写入控制台和文件（默认 ./logs/fx_YYYYMMDD.log，
@@ -1437,7 +1437,7 @@ def _run_default_flow(args: argparse.Namespace, date_str: str) -> int:
 
 
 # -----------------------------------------------------------------------
-# 单独更新利率 + 上传 SFTP + 完成通知（fxrate-update）
+# 单独更新利率 + 上传 SFTP + 完成通知（baserate-update）
 # -----------------------------------------------------------------------
 
 def _build_rate_update_finish_text(
@@ -1601,7 +1601,7 @@ def _run_rate_update_mode(args: argparse.Namespace, date_str: str) -> int:
 
 
 def rate_update_main() -> None:
-    """fxrate-update 命令入口：只更新利率 → 上传 SFTP → 发送完成播报。"""
+    """baserate-update 命令入口：只更新利率 → 上传 SFTP → 发送完成播报。"""
     parser = argparse.ArgumentParser(description="更新港元最优惠利率并上传 SFTP")
     parser.add_argument(
         "--date", "-d",

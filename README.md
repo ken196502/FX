@@ -13,11 +13,11 @@ uv run fxmail --no-reuse            # 忽略当日缓存，强制重新抓取 BO
 uv run fxmail --log-level DEBUG     # 排障：输出调试级别日志
 uv run fxmail --sftp-tree           # 只列出 SFTP 根目录第一层后退出（不发邮件）
 uv run fxmail --sftp-tree 20261009 --sftp-depth 2
-uv run fxrate-update                # 单独更新利率 → 上传 SFTP → 每次发完成播报
-uv run fxrate-update -d 20261009 --force  # 指定日期、强制生成并上传
+uv run baserate-update              # 单独更新利率 → 上传 SFTP → 每次发完成播报
+uv run baserate-update -d 20261009 --force  # 指定日期、强制生成并上传
 ```
 
-## 单独更新利率 + 上传 SFTP（uv run fxrate-update）
+## 单独更新利率 + 上传 SFTP（uv run baserate-update）
 
 独立命令，只处理港元最优惠利率，不抓 BOCHK 牌价/HKEx、不发邮件、不上传 SMB：
 
