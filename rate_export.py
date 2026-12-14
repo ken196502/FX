@@ -968,14 +968,16 @@ def _save_snapshot(
     bochk_update_times: dict[str, str],
     exchange_rows: list[dict] | None = None,
     hkex_data: dict | None = None,
-    prime_rate_data: dict | None = None,
 ) -> None:
     """写入当日汇率快照，供同日后续运行复用。
 
-    除自定义汇率（BOCHK）外，也保存交易所汇率（HKEx）、HKEx 原始数据
-    与港元最优惠利率，使同日第二次及以后的运行无需再抓这些页面、
-    也不会重复改写 Excel 文件（文件字节保持稳定，SMB「不重复上传」的
-    大小判断才可靠）。
+    除自定义汇率（BOCHK）外，也保存交易所汇率（HKEx）与 HKEx 原始数据，
+    使同日第二次及以后的运行无需再抓这些页面、也不会重复改写 Excel 文件
+    （文件字节保持稳定，SMB「不重复上传」的大小判断才可靠）。
+
+    港元最优惠利率由独立的 baserate-update 命令记录到同一快照；本函数
+    不抓取利率，写入时会保留快照文件中已有的 prime_rate_data，避免
+    fxmail 流程抹掉利率命令记录的历史。
 
     Args:
         snapshot_path: 快照文件路径
@@ -987,8 +989,16 @@ def _save_snapshot(
         bochk_update_times: 三个牌价页的资料更新时间
         exchange_rows: 交易所汇率行列表，未抓取时为空
         hkex_data: HKEx 原始数据字典（含 xls_url 等），未抓取时为空
-        prime_rate_data: 港元最优惠利率字典，未抓取时为空
     """
+    # 保留 baserate-update 已写入的利率记录，勿用空值覆盖
+    prime_rate_data: dict = {}
+    if snapshot_path.exists():
+        try:
+            existing = json.loads(snapshot_path.read_text(encoding="utf-8"))
+            if isinstance(existing, dict) and existing.get("date_str") == date_str:
+                prime_rate_data = existing.get("prime_rate_data") or {}
+        except Exception as exc:
+            logger.debug("[RE] 读取旧快照利率记录失败，忽略: %s", exc)
     payload = {
         "date_str": date_str,
         "created_at": dt.datetime.now().isoformat(timespec="seconds"),
@@ -999,7 +1009,7 @@ def _save_snapshot(
         "bochk_update_times": bochk_update_times,
         "exchange_rows": exchange_rows or [],
         "hkex_data": hkex_data or {},
-        "prime_rate_data": prime_rate_data or {},
+        "prime_rate_data": prime_rate_data,
     }
     try:
         snapshot_path.write_text(
@@ -1026,18 +1036,17 @@ def process_rate_export(
     include_hkex: bool = True,
     capture_screenshots: bool = True,
     reuse_daily: bool = True,
-    force_base_rate: bool = False,
 ) -> dict:
     """从 BOCHK 获取汇率并按 TFISF Excel 公式计算自定义汇率，生成 xlsx 文件。
 
-    当日已经跑过一次时，默认复用当日快照中的自定义汇率、交易所汇率、
-    港元最优惠利率与 BOCHK 截图：不再抓取 BOCHK，快照里已有交易所汇率
-    时也不再抓取 HKEx、不重复改写 Excel 文件（文件字节保持稳定，
-    SMB「不重复上传」的大小判断才可靠）；只有当日快照不存在（或快照里
-    没有对应数据）时才真正抓取对应页面。
+    本函数只处理外汇汇率（自定义汇率 + 交易所汇率）；港元最优惠利率已
+    拆到独立的 baserate-update 命令，此处不再抓取、不生成 base_rate 表。
 
-    港元最优惠利率表只在该利率与历史快照中最近一次记录不同时才生成；
-    force_base_rate=True 时无论是否变化都生成。
+    当日已经跑过一次时，默认复用当日快照中的自定义汇率、交易所汇率与
+    BOCHK 截图：不再抓取 BOCHK，快照里已有交易所汇率时也不再抓取 HKEx、
+    不重复改写 Excel 文件（文件字节保持稳定，SMB「不重复上传」的大小
+    判断才可靠）；只有当日快照不存在（或快照里没有对应数据）时才真正
+    抓取对应页面。写入快照时会保留 baserate-update 记录的利率字段。
 
     Args:
         date_str: YYYYMMDD 格式日期，None 表示今天
@@ -1046,13 +1055,10 @@ def process_rate_export(
         send_error_notify: 出错时是否发送企业微信通知，默认 True
         include_hkex: 是否抓取 HKEx 印花税率并生成交易所汇率.xlsx，
             默认 True（完整方案）；False 时只抓 BOCHK，只生成自定义汇率
-            （港元最优惠利率表始终随 BOCHK 一起抓取）
         capture_screenshots: 是否截图 BOCHK 牌价页面作为邮件附件，
             默认 True；截图失败只记录警告，不影响主流程
-        reuse_daily: 是否复用当日快照（自定义汇率、交易所汇率、
-            港元最优惠利率与截图），默认 True；False 则强制重新抓取
-            BOCHK / HKEx / 港元最优惠利率并重新生成文件
-        force_base_rate: True 时即使利率无变化也生成 base_rate 文件
+        reuse_daily: 是否复用当日快照（自定义汇率、交易所汇率与截图），
+            默认 True；False 则强制重新抓取 BOCHK / HKEx 并重新生成文件
 
     Returns:
         包含以下键的字典：
@@ -1060,8 +1066,6 @@ def process_rate_export(
           - date_val: dt.date 日期对象
           - custom_path: 自定义汇率 xlsx 文件路径
           - exchange_path: 交易所汇率 xlsx 文件路径
-          - base_rate_path: 港元最优惠利率 xlsx 文件路径；利率无变化时 None
-          - base_rate_changed: 利率是否与历史记录不同（或强制生成）
           - custom_rows: 自定义汇率行列表
           - exchange_rows: 交易所汇率行列表
           - bochk_hkd_raw: BOCHK 港币原始汇率字典
@@ -1117,10 +1121,6 @@ def process_rate_export(
             if isinstance(r, dict)
         ]
         snapshot_hkex_data = snapshot.get("hkex_data") or {}
-        prime_rate_data = snapshot.get("prime_rate_data") or {}
-        prime_fetched = bool(prime_rate_data)
-        if prime_fetched:
-            logger.info("[RE] 复用当日快照中的港元最优惠利率，跳过页面抓取")
         logger.info(
             "[RE] 复用当日已有自定义汇率(date=%s, 快照 %s，生成于 %s)，"
             "跳过 BOCHK 抓取",
@@ -1146,14 +1146,6 @@ def process_rate_export(
         )
         snapshot_exchange_rows = []
         snapshot_hkex_data = {}
-        prime_rate_data = _collect_bochk_prime_rate(errors)
-        prime_fetched = True
-
-    # 当日快照是旧版本（没有港元最优惠利率）时补抓一次，
-    # 保证补跑同样能生成 base_rate 文件
-    if not prime_fetched:
-        prime_rate_data = _collect_bochk_prime_rate(errors)
-        prime_fetched = True
 
     hkex_data: dict = {}
     hkex_rows: list[dict] = []
@@ -1197,44 +1189,12 @@ def process_rate_export(
         _write_xlsx(custom_rows, custom_path, date_val)
         logger.info("[RE] 生成自定义汇率: %s (%d 行)", custom_path, len(custom_rows))
 
-    # 港元最优惠利率导入表：与历史快照中最近一次利率比较，
-    # 有变化（或 force_base_rate）才生成，避免利率没变时天天上传。
-    base_rate_path: Path | None = None
-    base_rate_changed = False
-    if prime_rate_data:
-        current_rate = _to_float(prime_rate_data.get("rate_percent"))
-        previous_rate = _last_recorded_prime_rate(out_dir, date_str)
-        actual_change = (
-            previous_rate is None
-            or round(current_rate, 6) != round(previous_rate, 6)
-        )
-        base_rate_changed = force_base_rate or actual_change
-        if base_rate_changed:
-            base_rate_path = out_dir / f"base_rate{yymmdd}.xlsx"
-            _write_base_rate_xlsx(prime_rate_data, base_rate_path)
-            prev_text = (
-                f"{previous_rate:.5f}%" if previous_rate is not None else "无记录"
-            )
-            if actual_change:
-                reason = f"上次 {prev_text} -> 本次 {current_rate:.5f}%"
-            else:
-                reason = f"强制生成，利率未变化 ({current_rate:.5f}%)"
-            logger.info("[RE] 港元最优惠利率%s，生成: %s", reason, base_rate_path)
-        else:
-            logger.info(
-                "[RE] 港元最优惠利率与上次一致 (%.5f%%)，不生成 base_rate 文件",
-                current_rate,
-            )
-    else:
-        logger.warning("[RE] 未获取到港元最优惠利率，不生成 base_rate 文件")
-
     if not snapshot:
         _save_snapshot(
             snapshot_path, date_str, custom_rows,
             bochk_hkd_raw, bochk_usd_raw, bochk_fx_raw,
             bochk_update_times,
             exchange_rows=exchange_rows, hkex_data=hkex_data,
-            prime_rate_data=prime_rate_data,
         )
 
     # 仅在有实际交易所汇率时生成交易所汇率.xlsx（非交易日/HKEx 无数据时
@@ -1259,18 +1219,14 @@ def process_rate_export(
             "[RE] 无交易所汇率数据(HKEx 无数据/非交易日), 不生成交易所汇率.xlsx"
         )
 
-    # 当日快照此前没有交易所汇率（如当天首次以仅 BOCHK 模式跑过）
-    # 或没有港元最优惠利率（旧版快照）时，本次抓到了就补存进快照
-    if snapshot and (
-        (not snapshot_exchange_rows and exchange_rows)
-        or not (snapshot.get("prime_rate_data") or {})
-    ):
+    # 当日快照此前没有交易所汇率（如当天首次以仅 BOCHK 模式跑过）时，
+    # 本次抓到了就补存进快照
+    if snapshot and not snapshot_exchange_rows and exchange_rows:
         _save_snapshot(
             snapshot_path, date_str, custom_rows,
             bochk_hkd_raw, bochk_usd_raw, bochk_fx_raw,
             bochk_update_times,
             exchange_rows=exchange_rows, hkex_data=hkex_data,
-            prime_rate_data=prime_rate_data,
         )
         logger.info("[RE] 新增数据已补入当日快照: %s", snapshot_path.name)
 
@@ -1306,11 +1262,8 @@ def process_rate_export(
     else:
         logger.info("[RE] 汇率整合导出完成，本次无数据异常")
     logger.info(
-        "[RE] 汇总: 自定义 %d 行, 交易所 %d 行, 最优惠利率 %s, "
-        "截图 %d 张, 耗时 %.1fs",
-        len(custom_rows), len(exchange_rows),
-        f"{prime_rate_data['rate_percent']:.5f}%" if prime_rate_data else "无",
-        len(screenshots), elapsed,
+        "[RE] 汇总: 自定义 %d 行, 交易所 %d 行, 截图 %d 张, 耗时 %.1fs",
+        len(custom_rows), len(exchange_rows), len(screenshots), elapsed,
     )
 
     return {
@@ -1318,8 +1271,6 @@ def process_rate_export(
         "date_val": date_val,
         "custom_path": custom_path,
         "exchange_path": exchange_path,
-        "base_rate_path": base_rate_path,
-        "base_rate_changed": base_rate_changed,
         "custom_rows": custom_rows,
         "exchange_rows": exchange_rows,
         "bochk_hkd_raw": bochk_hkd_raw,
@@ -1327,7 +1278,6 @@ def process_rate_export(
         "bochk_fx_raw": bochk_fx_raw,
         "bochk_update_times": bochk_update_times,
         "hkex_data": hkex_data,
-        "prime_rate_data": prime_rate_data,
         "screenshots": screenshots,
         "errors": errors,
     }

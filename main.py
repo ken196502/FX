@@ -9,8 +9,7 @@ main.py - FX 汇率邮件发送入口
     uv run fxmail --log-level DEBUG --log-dir ./logs  # 排障：输出调试日志
     uv run fxmail --sftp-tree          # 只列出 SFTP 根目录第一层后退出（不发邮件）
     uv run fxmail --sftp-tree 20261009 --sftp-depth 2
-    uv run fxmail --upload-sftp 20261009 --force  # 强制覆盖 SFTP 所有同名文件
-    uv run fxmail --date 20261009 --force-base-rate  # 只覆盖 SFTP 上的 base_rate
+    uv run fxmail --upload-sftp 20261009 --force  # 强制覆盖 SFTP 同名文件
     uv run baserate-update            # 单独更新利率+上传 SFTP+每次发完成播报
     uv run baserate-update -d 20261009 --force  # 指定日期、强制生成并上传
 
@@ -32,10 +31,9 @@ SFTP 上传（环境变量，可选）：
     SFTP=host[:port] / SFTP_DIR / SFTP_USER / SFTP_PWD
     给 BOC_RECIEVER 发出「仅自定义汇率」邮件后，会把该 Excel 同步上传到
     <SFTP_DIR>/<YYYYMMDD>/ 下（目录不存在自动创建）。
-    港元最优惠利率表 base_rate<yymmdd>.xlsx 只在利率与历史记录（当日快照）
-    相比有变化时才生成并同步到同一日期目录，不受邮件收件人配置影响。
-    远端已存在同名文件时默认跳过；--force 覆盖所有 SFTP 同名文件，
-    --force-base-rate 只覆盖 base_rate（不影响自定义汇率）。
+    港元最优惠利率表 base_rate<yymmdd>.xlsx 不由本流程处理，改由独立的
+    baserate-update 命令生成并上传到同一日期目录。
+    远端已存在同名文件时默认跳过；--force 覆盖 SFTP 同名文件。
     未配置 SFTP / SFTP_USER 时跳过；上传失败只记日志并发企业微信通知，
     不影响已发出的邮件。
     用 --sftp-tree [PATH] 可只列出 SFTP 目录后退出（不发邮件）：
@@ -61,8 +59,8 @@ SMB 上传（默认流程，可选）：
 流程（默认流程）：
     1. 当天还没有生成过汇率 Excel 时，先尝试抓取——检测到 FX_RECIEVER
        （或未配置任何收件人）时银行（BOCHK）和交易所（HKEx）都抓；只有
-       BOC_RECIEVER 时只抓银行；无论哪种模式都同时抓港元最优惠利率页面，
-       与历史利率相比有变化时才在 temp/ 生成 base_rate<yymmdd>.xlsx；
+       BOC_RECIEVER 时只抓银行。本流程只处理外汇汇率，不抓港元最优惠利率、
+       不生成 base_rate（由 baserate-update 命令单独处理）；
     2. 已配置 SMB 时把当天已抓取的汇率 Excel 上传到
        <SMB_REMOTE_DIR>/<YYYY>/<YYYYMMDD>/，远端已存在同大小同名文件时跳过，
        不重复上传；
@@ -71,9 +69,7 @@ SMB 上传（默认流程，可选）：
          （并发往 SFTP）；已经上传过就不发；
        - FX_RECIEVER：自定义/交易所只要有一个本轮新上传过，就把两个附件
          放一起发一封邮件；无交易所汇率时不发，避免误导；
-    4. 港元最优惠利率表（有变化才生成）同步到 SFTP 的日期目录
-       （未配置 SFTP 时跳过，此步骤不影响邮件）；
-    5. 未配置 SMB 时只在本地生成 Excel，不上传，按原行为发邮件。
+    4. 未配置 SMB 时只在本地生成 Excel，不上传，按原行为发邮件。
 
 当日复用：
     自定义汇率（含 自定义汇率yymmdd.xlsx 与 BOCHK 页面截图）以日期为维度
@@ -778,71 +774,20 @@ def _upload_boc_excel_to_sftp(
     logger.info("[FX] 自定义汇率已上传到 SFTP: %s", remote_path)
 
 
-def _upload_base_rate_to_sftp(
-    base_rate_path: Path | None,
-    date_str: str,
-    force: bool = False,
-    force_base_rate: bool = False,
-) -> None:
-    """把港元最优惠利率 Excel 上传到 SFTP 的日期目录下。
-
-    远端路径为 <SFTP_DIR>/<YYYYMMDD>/base_rate<yymmdd>.xlsx，
-    与自定义汇率使用同一个日期目录。远端已存在同名文件时跳过，
-    force（全部文件）或 force_base_rate（仅本文件）为 True 时覆盖；
-    未配置 SFTP 时跳过；上传失败只记日志并发企业微信通知，不影响邮件。
-
-    Args:
-        base_rate_path: base_rate xlsx 本地路径，None 或文件不存在时跳过
-        date_str: 目标日期 YYYYMMDD，用作 SFTP 上的子目录名
-        force: True 时覆盖所有 SFTP 同名文件
-        force_base_rate: True 时仅覆盖 base_rate 同名文件
-    """
-    if not base_rate_path or not Path(base_rate_path).exists():
-        logger.warning(
-            "[FX] 港元最优惠利率文件不存在，跳过 SFTP 上传 "
-            "(date=%s, path=%s)",
-            date_str, base_rate_path,
-        )
-        return
-    if not sftp_enabled():
-        logger.info("[FX] 未配置 SFTP（SFTP / SFTP_USER），跳过上传")
-        return
-    try:
-        remote_path = upload_rate_file(
-            Path(base_rate_path), date_str,
-            force=force or force_base_rate,
-        )
-    except Exception as exc:
-        logger.error("[FX] 上传港元最优惠利率到 SFTP 失败: %s", exc)
-        try:
-            send_error(
-                f"【汇率导出异常 {date_str}】SFTP 上传 base_rate 失败: {exc}"
-            )
-        except Exception as we:
-            logger.error("[FX] 企业微信错误通知发送失败: %s", we)
-        return
-    if remote_path is None:
-        logger.info("[FX] 港元最优惠利率远端已存在，未重复上传 (date=%s)", date_str)
-        return
-    logger.info("[FX] 港元最优惠利率已上传到 SFTP: %s", remote_path)
-
-
 def _upload_custom_to_sftp(
     date_str: str,
     force: bool = False,
-    force_base_rate: bool = False,
 ) -> int:
     """只把 temp 里的自定义汇率 Excel 上传到 SFTP 后退出，不发邮件。
 
     远端路径与 --upload-boc 一致：<SFTP_DIR>/<YYYYMMDD>/<文件名>。
-    远端已存在同名文件时跳过（自定义汇率仅在 force=True 时覆盖，
-    base_rate 在 force 或 force_base_rate 为 True 时覆盖）；
+    远端已存在同名文件时跳过（仅在 force=True 时覆盖）；
+    港元最优惠利率由独立的 baserate-update 命令上传，此处不涉及。
     找不到本地文件或未配置 SFTP 时报错退出（退出码 1）。
 
     Args:
         date_str: 目标日期 YYYYMMDD，用作 SFTP 上的子目录名
-        force: True 时覆盖所有 SFTP 同名文件
-        force_base_rate: True 时仅覆盖 base_rate 同名文件
+        force: True 时覆盖 SFTP 同名文件
 
     Returns:
         进程退出码：0 成功，1 失败
@@ -874,15 +819,6 @@ def _upload_custom_to_sftp(
             "[FX] 自定义汇率已上传到 SFTP: %s -> %s", local_path, remote_path,
         )
         print(f"已上传: {local_path} -> {remote_path}")
-    # 同期的港元最优惠利率表：利率无变化时不生成文件，也就没有上传
-    base_rate_path = _TEMP_DIR / f"base_rate{yymmdd}.xlsx"
-    if base_rate_path.exists():
-        _upload_base_rate_to_sftp(
-            base_rate_path, date_str,
-            force=force, force_base_rate=force_base_rate,
-        )
-    else:
-        logger.info("[FX] 无 base_rate 文件（利率未变化），跳过 SFTP 上传")
     return 0
 
 
@@ -972,15 +908,6 @@ def _run_smb_mode(args: argparse.Namespace, date_str: str) -> int:
             )
             print(f"已上传: {local_path} -> {remote_path}")
 
-    # 港元最优惠利率表同步到 SFTP（利率有变化才生成文件）
-    base_rate_path = _TEMP_DIR / f"base_rate{yymmdd}.xlsx"
-    if base_rate_path.exists():
-        _upload_base_rate_to_sftp(
-            base_rate_path, date_str,
-            force=args.force, force_base_rate=args.force_base_rate,
-        )
-    else:
-        logger.info("[FX] 无 base_rate 文件（利率未变化），跳过 SFTP 上传")
     return 1 if failed else 0
 
 
@@ -1005,7 +932,6 @@ def _capture_rate_files(args: argparse.Namespace, date_str: str) -> int:
             send_error_notify=not args.no_wechat,
             include_hkex=True,
             reuse_daily=not args.no_reuse,
-            force_base_rate=args.force or args.force_base_rate,
         )
     except Exception as exc:
         logger.error("[FX] 汇率抓取失败: %s\n%s", exc, traceback.format_exc())
@@ -1030,7 +956,6 @@ def _capture_rate_files(args: argparse.Namespace, date_str: str) -> int:
         str(p) for p in (
             result.get("custom_path"),
             result.get("exchange_path"),
-            result.get("base_rate_path"),
         )
         if p
     ]
@@ -1123,9 +1048,9 @@ def main() -> None:
     parser.add_argument(
         "--upload-sftp",
         metavar="YYYYMMDD",
-        help="只把 temp 里的自定义汇率(自定义汇率{yymmdd}.xlsx)与港元最优惠利率"
-             "(base_rate{yymmdd}.xlsx，存在时)上传到 SFTP 并退出，"
-             "不抓取、不发邮件、不发企业微信",
+        help="只把 temp 里的自定义汇率(自定义汇率{yymmdd}.xlsx)上传到 SFTP "
+             "并退出，不抓取、不发邮件、不发企业微信；"
+             "港元最优惠利率请用 baserate-update",
     )
     parser.add_argument(
         "--upload-smb",
@@ -1147,20 +1072,15 @@ def main() -> None:
         action="store_true",
         help="SFTP 上传时覆盖所有远端已存在的同名文件（默认已存在则跳过）",
     )
-    parser.add_argument(
-        "--force-base-rate",
-        action="store_true",
-        help="只覆盖 SFTP 上的 base_rate<yymmdd>.xlsx，不影响其他文件",
-    )
     args = parser.parse_args()
 
     # 按命令行参数重新初始化日志（模块导入时已用默认配置过一次）
     setup_logging(level=args.log_level, log_dir=args.log_dir, force=True)
     logger.info(
         "[FX] 命令行参数: date=%s, no_wechat=%s, no_reuse=%s, force=%s, "
-        "force_base_rate=%s, log_level=%s",
+        "log_level=%s",
         args.date or "(今天)", args.no_wechat, args.no_reuse, args.force,
-        args.force_base_rate, args.log_level or "(默认 INFO)",
+        args.log_level or "(默认 INFO)",
     )
     logger.info("[FX] 日志文件: %s", log_file_path() or "(仅控制台)")
 
@@ -1177,9 +1097,7 @@ def main() -> None:
             logger.error("日期格式不正确 %s (应为 YYYYMMDD)", date_str)
             print(f"错误: 日期格式不正确 {date_str} (应为 YYYYMMDD)", file=sys.stderr)
             sys.exit(1)
-        sys.exit(_upload_custom_to_sftp(
-            date_str, force=args.force, force_base_rate=args.force_base_rate,
-        ))
+        sys.exit(_upload_custom_to_sftp(date_str, force=args.force))
 
     # SMB 模式：已配置 SMB 则上传当日已抓取的汇率 Excel；未配置则改为抓取
     if args.upload_smb:
@@ -1270,7 +1188,6 @@ def _run_default_flow(args: argparse.Namespace, date_str: str) -> int:
             send_error_notify=not args.no_wechat,
             include_hkex=include_hkex,
             reuse_daily=not args.no_reuse,
-            force_base_rate=args.force or args.force_base_rate,
         )
     except Exception as exc:
         tb_text = traceback.format_exc()
@@ -1348,15 +1265,6 @@ def _run_default_flow(args: argparse.Namespace, date_str: str) -> int:
                     "[FX] 已上传到 SMB: %s -> %s", local_path, remote_path,
                 )
                 print(f"已上传: {local_path} -> {remote_path}")
-
-    # 2.5 港元最优惠利率表同步到 SFTP（不受邮件收件人配置影响）
-    if result.get("base_rate_path"):
-        _upload_base_rate_to_sftp(
-            result["base_rate_path"], date_str,
-            force=args.force, force_base_rate=args.force_base_rate,
-        )
-    else:
-        logger.info("[FX] 港元最优惠利率未变化，未生成文件，跳过 SFTP 上传")
 
     # 3. 发邮件：只有本轮新上传过对应文件才发
     failed = bool(hkex_errors)
