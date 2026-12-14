@@ -21,9 +21,15 @@ uv run baserate-update -d 20261009 --force  # 指定日期、强制生成并上�
 
 独立命令，只处理港元最优惠利率，不抓 BOCHK 牌价/HKEx、不发邮件、不上传 SMB：
 
-1. 重新抓取 BOCHK 港元最优惠利率，与历史快照中最近一次利率比较，有变化（或 `--force`）才生成 `temp/base_rate<yymmdd>.xlsx`；本次利率合并写入当日快照供后续日期比较；
-2. 已生成时上传到 SFTP 的 `<SFTP_DIR>/<YYYYMMDD>/`，远端已存在同名文件且未指定 `--force` 时跳过；利率未变化无文件时跳过上传；
-3. **每次运行都用 `send_finish`（`FINISH_REPORT_WEBHOOK_KEY`）发一条播报**：利率未变化发「监控中银汇率未变化（X%）」，利率变化发「监控中银利率变化：X%，前值Y%，已上传sftp等待恒生同步」；首次运行无历史利率时不播报（照常生成上传）。失败用 `send_error`（`ERROR_REPORT_WEBHOOK_KEY`）发错误告警；`--no-wechat` 关闭所有企业微信通知。
+1. 重新抓取 BOCHK 港元最优惠利率，与历史快照中最近一次利率比较；本次利率合并写入当日快照供后续日期比较。生成/上传决策以「运行前 `temp/base_rate<yymmdd>.xlsx` 是否已存在」为准（本地当日文件即「今天已跑过」的标记）：
+   - **本地当日文件不存在**（最新文件还是旧日期）：强制生成当日 `base_rate<yymmdd>.xlsx` 并上传到 SFTP 的 `<SFTP_DIR>/<YYYYMMDD>/`，远端已存在同名文件时仅在 `--force` 时覆盖；
+   - **本地当日文件已存在**（今天已跑过一次）：删除 SFTP 上当日 `base_rate<yymmdd>.xlsx`（清除待处理标记），**不再上传**，避免下游（恒生）误以为还有待处理利率；远端本就没有该文件时也算成功、无需删除。
+2. **`--force`** 只影响「上传分支」：强制生成并覆盖 SFTP 同名文件；不改变「当日已跑过则删除、不上传」的判定。
+3. **每次运行都用 `send_finish`（`FINISH_REPORT_WEBHOOK_KEY`）发一条播报**：
+   - 上传分支：利率未变化发「监控中银汇率未变化（X%）」，利率变化发「监控中银利率变化：X%，前值Y%，已上传sftp等待恒生同步」；
+   - 删除分支（当日已跑过）：结尾改为「恒生已同步」——变化发「监控中银利率变化：X%，前值Y%，恒生已同步」，未变化发「监控中银汇率未变化（X%），恒生已同步」，不再声称本次上传。
+
+   首次运行无历史利率时不播报。失败用 `send_error`（`ERROR_REPORT_WEBHOOK_KEY`）发错误告警；`--no-wechat` 关闭所有企业微信通知。
 
 未配置 SFTP（`SFTP` / `SFTP_USER`）或未配置 `FINISH_REPORT_WEBHOOK_KEY` 会按失败处理并以退出码 1 结束，不做静默兜底。支持 `--date`/`-d`、`--force`、`--no-wechat`、`--log-level`、`--log-dir`。
 

@@ -118,6 +118,7 @@ from smb_upload import smb_enabled
 from smb_upload import upload_rate_file as upload_rate_file_to_smb
 from sftp_upload import (
     DEFAULT_TREE_DEPTH,
+    delete_rate_file,
     list_tree,
     sftp_enabled,
     upload_rate_file,
@@ -1351,15 +1352,20 @@ def _run_default_flow(args: argparse.Namespace, date_str: str) -> int:
 def _build_rate_update_finish_text(
     current_rate: float | None,
     previous_rate: float | None,
+    sftp_synced: bool = False,
 ) -> str:
-    """构建中银利率监控播报文案（每次运行二选一）。
+    """构建中银利率监控播报文案。
 
-    - 利率变化：监控中银利率变化：5.12500%，前值5.00000%，已上传sftp等待恒生同步
-    - 利率未变化：监控中银汇率未变化（5.00000%）
+    上传分支（sftp_synced=False）：
+      - 利率变化：监控中银利率变化：5.12500%，前值5.00000%，已上传sftp等待恒生同步
+      - 利率未变化：监控中银汇率未变化（5.00000%）
+    删除分支（sftp_synced=True，当日已跑过、SFTP 文件已清除）：结尾改为
+      「恒生已同步」，不再声称本次上传。
 
     Args:
         current_rate: 本次利率百分数
         previous_rate: 上次利率百分数，无历史记录时为 None
+        sftp_synced: True 表示走的是删除分支（今天已跑过、恒生已同步）
 
     Returns:
         完成通知文本
@@ -1372,24 +1378,36 @@ def _build_rate_update_finish_text(
         and current_rate is not None
         and round(previous_rate, 6) != round(current_rate, 6)
     )
+    if sftp_synced:
+        tail = "恒生已同步"
+    else:
+        tail = "已上传sftp等待恒生同步"
     if changed:
         return (
             f"监控中银利率变化：{rate_text}，"
-            f"前值{previous_rate:.5f}%，已上传sftp等待恒生同步"
+            f"前值{previous_rate:.5f}%，{tail}"
         )
+    if sftp_synced:
+        return f"监控中银汇率未变化（{rate_text}），恒生已同步"
     return f"监控中银汇率未变化（{rate_text}）"
 
 
 def _run_rate_update_mode(args: argparse.Namespace, date_str: str) -> int:
-    """单独更新港元最优惠利率 → 上传 SFTP → 每次发完成播报。
+    """单独更新港元最优惠利率 → 按当日本地文件决定上传/删除 → 每次发完成播报。
 
-    1. 重新抓取港元最优惠利率，与历史比较，按需生成 base_rate<yymmdd>.xlsx；
-    2. 已生成时上传到 SFTP 的 <SFTP_DIR>/<YYYYMMDD>/（远端已存在同名文件且
-       未指定 --force 时跳过）；利率未变化无文件时跳过上传；
-    3. 每次运行都走 send_finish（FINISH_REPORT_WEBHOOK_KEY）播报：未变化
-       「监控中银汇率未变化（X%）」/ 变化「监控中银利率变化：X%，前值Y%，
-       已上传sftp等待恒生同步」；首次运行无历史利率时不播报。失败走
-       send_error（ERROR_REPORT_WEBHOOK_KEY）。--no-wechat 时不发任何通知。
+    幂等标记逻辑（本地当日文件即「今天是否已生成过」）：
+      - 运行前 temp/base_rate<yymmdd>.xlsx 已存在 → 今天已跑过一次，删除
+        SFTP 上当日 base_rate 文件（清除待处理标记）、不再上传，避免下游
+        误以为还有待处理利率；
+      - 本地当日文件不存在（最新的还是旧日期）→ 抓取利率并强制生成当日
+        文件，上传到 SFTP 的 <SFTP_DIR>/<YYYYMMDD>/（--force 时覆盖远端
+        同名文件）；
+      - 未配置 SFTP 或删除/上传失败按失败处理，发 send_error、退出码 1。
+
+    播报：每次运行都走 send_finish（FINISH_REPORT_WEBHOOK_KEY）。上传分支文案
+    「监控中银汇率未变化（X%）」/「监控中银利率变化：X%，前值Y%，已上传sftp
+    等待恒生同步」；删除分支（当日已跑过）结尾改为「恒生已同步」，不再声称
+    本次上传。首次运行无历史利率时不播报。--no-wechat 时不发通知。
 
     Args:
         args: 命令行参数命名空间（用 force / no_wechat）
@@ -1398,16 +1416,21 @@ def _run_rate_update_mode(args: argparse.Namespace, date_str: str) -> int:
     Returns:
         进程退出码：0 成功，1 失败
     """
+    yymmdd = date_str[2:]
+    local_today = _TEMP_DIR / f"base_rate{yymmdd}.xlsx"
+    # 运行前是否已存在当日本地文件：是则代表今天已生成过 → 只清理远端、不重传
+    had_local_today = local_today.exists()
     logger.info(
-        "===== 利率更新+上传开始, date=%s, force=%s =====",
-        date_str, args.force,
+        "===== 利率更新+上传开始, date=%s, force=%s, 本地当日文件=%s =====",
+        date_str, args.force, "已存在" if had_local_today else "不存在",
     )
 
     # 1. 抓取利率并按需生成 base_rate（异常直接失败，不做兜底）
+    #    本地尚无当日文件时强制生成，保证「未生成新文件则生成兼上传」
     try:
         result = update_base_rate_only(
             date_str=date_str,
-            force=args.force,
+            force=args.force or not had_local_today,
         )
     except Exception as exc:
         logger.error("[FX] 利率更新失败:\n%s", traceback.format_exc())
@@ -1440,24 +1463,53 @@ def _run_rate_update_mode(args: argparse.Namespace, date_str: str) -> int:
     current_rate = result["current_rate"]
     previous_rate = result["previous_rate"]
 
-    # 2. 上传 base_rate 到 SFTP（利率未变化无文件则跳过）
-    if base_rate_path is None:
-        logger.info("[FX] 无 base_rate 文件（利率未变化），跳过 SFTP 上传")
-        print("利率未变化，未生成 base_rate，跳过上传")
-    else:
-        if not sftp_enabled():
-            logger.error(
-                "[FX] 未配置 SFTP（SFTP / SFTP_USER），无法上传 base_rate"
-            )
+    # 2. 按「运行前当日本地文件是否已存在」决定删除远端标记 / 上传
+    if not sftp_enabled():
+        logger.error("[FX] 未配置 SFTP（SFTP / SFTP_USER），无法处理 base_rate")
+        if not args.no_wechat:
+            try:
+                send_error(
+                    f"【利率更新异常 {date_str}】未配置 SFTP，"
+                    f"无法{'删除当日远端利率文件' if had_local_today else '上传 base_rate'}"
+                )
+            except Exception as we:
+                logger.error("[FX] 企业微信错误通知发送失败: %s", we)
+        print("错误: 未配置 SFTP，无法处理 base_rate", file=sys.stderr)
+        return 1
+
+    if had_local_today:
+        # 今天已生成过：删除 SFTP 上当日利率文件，不再上传（清除待处理标记）
+        try:
+            deleted = delete_rate_file(date_str)
+        except Exception as exc:
+            logger.error("[FX] 删除 SFTP 当日利率文件失败: %s", exc)
             if not args.no_wechat:
                 try:
                     send_error(
-                        f"【利率更新异常 {date_str}】未配置 SFTP，"
-                        f"无法上传 {base_rate_path.name}"
+                        f"【利率更新异常 {date_str}】删除 SFTP 当日利率文件失败: {exc}"
                     )
                 except Exception as we:
                     logger.error("[FX] 企业微信错误通知发送失败: %s", we)
-            print("错误: 未配置 SFTP，无法上传", file=sys.stderr)
+            print(f"错误: 删除 SFTP 当日利率文件失败: {exc}", file=sys.stderr)
+            return 1
+        if deleted:
+            logger.info("[FX] 当日已跑过，已删除 SFTP 上当日利率文件，不再上传")
+            print("当日已跑过: 已删除 SFTP 上当日利率文件，不再上传")
+        else:
+            logger.info("[FX] 当日已跑过，SFTP 上无当日利率文件，无需删除")
+            print("当日已跑过: SFTP 上无当日利率文件，未上传")
+    else:
+        # 本地当日文件不存在：强制生成后上传（远端同名文件仅在 --force 时覆盖）
+        if base_rate_path is None or not base_rate_path.exists():
+            logger.error("[FX] 本地当日利率文件未生成，无法上传: %s", local_today)
+            if not args.no_wechat:
+                try:
+                    send_error(
+                        f"【利率更新异常 {date_str}】本地当日利率文件未生成，无法上传"
+                    )
+                except Exception as we:
+                    logger.error("[FX] 企业微信错误通知发送失败: %s", we)
+            print("错误: 本地当日利率文件未生成，无法上传", file=sys.stderr)
             return 1
         try:
             remote_path = upload_rate_file(
@@ -1491,7 +1543,9 @@ def _run_rate_update_mode(args: argparse.Namespace, date_str: str) -> int:
                 "[FX] 无历史利率记录（首次运行），不发送完成播报",
             )
         else:
-            text = _build_rate_update_finish_text(current_rate, previous_rate)
+            text = _build_rate_update_finish_text(
+                current_rate, previous_rate, sftp_synced=had_local_today,
+            )
             try:
                 send_finish(text)
             except Exception as exc:
@@ -1518,7 +1572,8 @@ def rate_update_main() -> None:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="利率无变化时仍强制生成并上传 base_rate<yymmdd>.xlsx",
+        help="强制生成 base_rate<yymmdd>.xlsx，并覆盖 SFTP 上当日同名文件；"
+             "不影响「当日已跑过则删除远端、不上传」的判定",
     )
     parser.add_argument(
         "--no-wechat",

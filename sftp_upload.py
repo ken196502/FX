@@ -22,7 +22,8 @@ sftp_upload.py - 通过 SFTP 上传汇率 Excel
 已配置但连接/上传失败时抛出 RuntimeError，由调用方决定如何处理。
 远端已存在同名文件时默认跳过（返回 None），传 force=True 才覆盖。
 
-另外提供 list_tree()，可递归列出 SFTP 上的目录树（供 --sftp-tree 使用）。
+另外提供 delete_rate_file()，删除 SFTP 上当日 base_rate 文件（用于「当日
+已跑过一次则清除标记」的幂等逻辑），以及 list_tree() 递归列目录树。
 """
 
 from __future__ import annotations
@@ -254,6 +255,76 @@ def upload_rate_file(
     base = base.replace("\\", "/").strip("/")
     remote_path = "/".join(p for p in (base, date_str, Path(file_path).name) if p)
     return upload_file(file_path, remote_path, force=force)
+
+
+# ---------------------------------------------------------------------------
+# 删除远端文件（利率文件的「已处理」标记清理）
+# ---------------------------------------------------------------------------
+
+def delete_file(remote_path: str) -> bool:
+    """删除 SFTP 上的指定文件。
+
+    Args:
+        remote_path: 远端完整路径（含文件名）
+
+    Returns:
+        True 表示文件存在并已删除；False 表示远端本来就没有该文件
+
+    Raises:
+        RuntimeError: SFTP 未配置、连接失败、路径不是普通文件或删除失败
+    """
+    remote_path = remote_path.replace("\\", "/")
+    client, sftp = _open_sftp()
+    try:
+        try:
+            attr = sftp.stat(remote_path)
+        except OSError:
+            logger.info("[SFTP] 远端文件不存在，无需删除: %s", remote_path)
+            return False
+        if attr.st_mode is not None and not stat.S_ISREG(attr.st_mode):
+            raise RuntimeError(f"SFTP 远端路径不是文件，拒绝删除: {remote_path}")
+        sftp.remove(remote_path)
+        logger.info("[SFTP] 已删除远端文件: %s", remote_path)
+        return True
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        logger.error(
+            "[SFTP] 删除失败 (%s): %s: %s", remote_path,
+            type(exc).__name__, exc,
+        )
+        raise RuntimeError(
+            f"SFTP 删除失败 ({remote_path}): {type(exc).__name__}: {exc}"
+        ) from exc
+    finally:
+        sftp.close()
+        client.close()
+
+
+def delete_rate_file(
+    date_str: str,
+    remote_base: str | None = None,
+) -> bool:
+    """删除 SFTP 上当日的港元最优惠利率文件 base_rate<yymmdd>.xlsx。
+
+    远端路径与 upload_rate_file 上传 base_rate 时一致：
+    <SFTP_DIR>/<YYYYMMDD>/base_rate<yymmdd>.xlsx
+
+    Args:
+        date_str: 目标日期 YYYYMMDD
+        remote_base: SFTP 根目录，None 时取环境变量 SFTP_DIR
+
+    Returns:
+        True 表示文件存在并已删除；False 表示远端本来就没有该文件
+
+    Raises:
+        RuntimeError: SFTP 未配置、连接失败或删除失败
+    """
+    base = (remote_base if remote_base is not None else _env("SFTP_DIR")).strip()
+    base = base.replace("\\", "/").strip("/")
+    file_name = f"base_rate{date_str[2:]}.xlsx"
+    remote_path = "/".join(p for p in (base, date_str, file_name) if p)
+    return delete_file(remote_path)
 
 
 # ---------------------------------------------------------------------------
