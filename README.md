@@ -13,7 +13,19 @@ uv run fxmail --no-reuse            # 忽略当日缓存，强制重新抓取 BO
 uv run fxmail --log-level DEBUG     # 排障：输出调试级别日志
 uv run fxmail --sftp-tree           # 只列出 SFTP 根目录第一层后退出（不发邮件）
 uv run fxmail --sftp-tree 20261009 --sftp-depth 2
+uv run fxrate-update                # 单独更新利率 → 上传 SFTP → 每次发完成播报
+uv run fxrate-update -d 20261009 --force  # 指定日期、强制生成并上传
 ```
+
+## 单独更新利率 + 上传 SFTP（uv run fxrate-update）
+
+独立命令，只处理港元最优惠利率，不抓 BOCHK 牌价/HKEx、不发邮件、不上传 SMB：
+
+1. 重新抓取 BOCHK 港元最优惠利率，与历史快照中最近一次利率比较，有变化（或 `--force`）才生成 `temp/base_rate<yymmdd>.xlsx`；本次利率合并写入当日快照供后续日期比较；
+2. 已生成时上传到 SFTP 的 `<SFTP_DIR>/<YYYYMMDD>/`，远端已存在同名文件且未指定 `--force` 时跳过；利率未变化无文件时跳过上传；
+3. **每次运行都用 `send_finish`（`FINISH_REPORT_WEBHOOK_KEY`）发一条播报**：利率未变化发「监控中银汇率未变化（X%）」，利率变化发「监控中银利率变化：X%，前值Y%，已上传sftp等待恒生同步」；首次运行无历史利率时不播报（照常生成上传）。失败用 `send_error`（`ERROR_REPORT_WEBHOOK_KEY`）发错误告警；`--no-wechat` 关闭所有企业微信通知。
+
+未配置 SFTP（`SFTP` / `SFTP_USER`）或未配置 `FINISH_REPORT_WEBHOOK_KEY` 会按失败处理并以退出码 1 结束，不做静默兜底。支持 `--date`/`-d`、`--force`、`--no-wechat`、`--log-level`、`--log-dir`。
 
 ## SFTP 上传
 

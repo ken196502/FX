@@ -5,7 +5,8 @@ sc_infra.py - 企业微信 Webhook 通知
 通过企业微信机器人 Webhook 发送文本消息和文件。
 
 所需环境变量：
-  ERROR_REPORT_WEBHOOK_KEY - Webhook 的 key 部分
+  ERROR_REPORT_WEBHOOK_KEY  - 错误/异常通知的 Webhook key
+  FINISH_REPORT_WEBHOOK_KEY - 完成报告通知的 Webhook key（send_finish）
 """
 
 from __future__ import annotations
@@ -30,11 +31,11 @@ def _env(key: str) -> str:
     return os.getenv(key, "").strip().strip('"').strip("'")
 
 
-def _webhook_key() -> str:
-    key = _env("ERROR_REPORT_WEBHOOK_KEY")
+def _webhook_key(env_name: str = "ERROR_REPORT_WEBHOOK_KEY") -> str:
+    key = _env(env_name)
     if not key:
-        logger.error("[WeChat] ERROR_REPORT_WEBHOOK_KEY 未配置，无法发送通知")
-        raise RuntimeError("ERROR_REPORT_WEBHOOK_KEY 未配置")
+        logger.error("[WeChat] %s 未配置，无法发送通知", env_name)
+        raise RuntimeError(f"{env_name} 未配置")
     return key
 
 
@@ -159,7 +160,7 @@ def send_wechat_file(file_path: Path) -> dict:
 
 
 def send_error(text: str) -> dict:
-    """发送错误通知到企业微信 Webhook。
+    """发送错误通知到企业微信 Webhook（ERROR_REPORT_WEBHOOK_KEY）。
 
     Args:
         text: 错误信息文本
@@ -169,3 +170,27 @@ def send_error(text: str) -> dict:
     """
     logger.warning("[WeChat] 发送错误通知: %s", text)
     return send_wechat(f"❌ {text}")
+
+
+def send_finish(text: str) -> dict:
+    """发送完成/成功报告到企业微信 Webhook（FINISH_REPORT_WEBHOOK_KEY）。
+
+    与 send_error 使用不同的 key，便于完成通知与异常告警分流。
+    未配置 FINISH_REPORT_WEBHOOK_KEY 时抛出 RuntimeError，不做静默兜底。
+
+    Args:
+        text: 完成报告文本内容
+
+    Returns:
+        API 返回的 JSON 字典
+    """
+    key = _webhook_key("FINISH_REPORT_WEBHOOK_KEY")
+    logger.info("[WeChat] 发送完成报告 (%d 字符)", len(text))
+    logger.debug("[WeChat] 完成报告内容: %s", text)
+    return _post_wechat(
+        _WECHAT_WEBHOOK_BASE,
+        params={"key": key},
+        label="完成报告",
+        json_payload={"msgtype": "text", "text": {"content": text}},
+        timeout=30,
+    )

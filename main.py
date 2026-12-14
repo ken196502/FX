@@ -11,6 +11,8 @@ main.py - FX 汇率邮件发送入口
     uv run fxmail --sftp-tree 20261009 --sftp-depth 2
     uv run fxmail --upload-sftp 20261009 --force  # 强制覆盖 SFTP 所有同名文件
     uv run fxmail --date 20261009 --force-base-rate  # 只覆盖 SFTP 上的 base_rate
+    uv run fxrate-update              # 单独更新利率+上传 SFTP+每次发完成播报
+    uv run fxrate-update -d 20261009 --force  # 指定日期、强制生成并上传
 
 日志：
     运行日志同时写入控制台和文件（默认 ./logs/fx_YYYYMMDD.log，
@@ -115,7 +117,7 @@ load_dotenv(Path(__file__).resolve().parent / ".env")
 
 from log_setup import get_logger, log_file_path, setup_logging
 from ms_mail import send_mail
-from sc_infra import send_error
+from sc_infra import send_error, send_finish
 from smb_upload import smb_enabled
 from smb_upload import upload_rate_file as upload_rate_file_to_smb
 from sftp_upload import (
@@ -128,6 +130,7 @@ from rate_export import (
     DEFAULT_MARKDOWN_FACTOR,
     MARKDOWN_FACTORS,
     process_rate_export,
+    update_base_rate_only,
 )
 from web_rates import (
     BOCHK_FXRATES_PAGE,
@@ -1431,6 +1434,217 @@ def _run_default_flow(args: argparse.Namespace, date_str: str) -> int:
         return 1
     logger.info("===== FX 完成 =====")
     return 0
+
+
+# -----------------------------------------------------------------------
+# 单独更新利率 + 上传 SFTP + 完成通知（fxrate-update）
+# -----------------------------------------------------------------------
+
+def _build_rate_update_finish_text(
+    current_rate: float | None,
+    previous_rate: float | None,
+) -> str:
+    """构建中银利率监控播报文案（每次运行二选一）。
+
+    - 利率变化：监控中银利率变化：5.12500%，前值5.00000%，已上传sftp等待恒生同步
+    - 利率未变化：监控中银汇率未变化（5.00000%）
+
+    Args:
+        current_rate: 本次利率百分数
+        previous_rate: 上次利率百分数，无历史记录时为 None
+
+    Returns:
+        完成通知文本
+    """
+    rate_text = (
+        f"{current_rate:.5f}%" if current_rate is not None else "未取到"
+    )
+    changed = (
+        previous_rate is not None
+        and current_rate is not None
+        and round(previous_rate, 6) != round(current_rate, 6)
+    )
+    if changed:
+        return (
+            f"监控中银利率变化：{rate_text}，"
+            f"前值{previous_rate:.5f}%，已上传sftp等待恒生同步"
+        )
+    return f"监控中银汇率未变化（{rate_text}）"
+
+
+def _run_rate_update_mode(args: argparse.Namespace, date_str: str) -> int:
+    """单独更新港元最优惠利率 → 上传 SFTP → 每次发完成播报。
+
+    1. 重新抓取港元最优惠利率，与历史比较，按需生成 base_rate<yymmdd>.xlsx；
+    2. 已生成时上传到 SFTP 的 <SFTP_DIR>/<YYYYMMDD>/（远端已存在同名文件且
+       未指定 --force 时跳过）；利率未变化无文件时跳过上传；
+    3. 每次运行都走 send_finish（FINISH_REPORT_WEBHOOK_KEY）播报：未变化
+       「监控中银汇率未变化（X%）」/ 变化「监控中银利率变化：X%，前值Y%，
+       已上传sftp等待恒生同步」；首次运行无历史利率时不播报。失败走
+       send_error（ERROR_REPORT_WEBHOOK_KEY）。--no-wechat 时不发任何通知。
+
+    Args:
+        args: 命令行参数命名空间（用 force / no_wechat）
+        date_str: 目标日期 YYYYMMDD
+
+    Returns:
+        进程退出码：0 成功，1 失败
+    """
+    logger.info(
+        "===== 利率更新+上传开始, date=%s, force=%s =====",
+        date_str, args.force,
+    )
+
+    # 1. 抓取利率并按需生成 base_rate（异常直接失败，不做兜底）
+    try:
+        result = update_base_rate_only(
+            date_str=date_str,
+            force=args.force,
+        )
+    except Exception as exc:
+        logger.error("[FX] 利率更新失败:\n%s", traceback.format_exc())
+        if not args.no_wechat:
+            try:
+                send_error(
+                    f"【利率更新异常 {date_str}】"
+                    f"{type(exc).__name__}: {exc}"
+                )
+            except Exception as we:
+                logger.error("[FX] 企业微信错误通知发送失败: %s", we)
+        print(f"错误: 利率更新失败: {exc}", file=sys.stderr)
+        return 1
+
+    for idx, err in enumerate(result.get("errors") or [], start=1):
+        logger.error("[FX] 利率更新错误 %d: %s", idx, err)
+    if result.get("errors"):
+        if not args.no_wechat:
+            try:
+                send_error(
+                    f"【利率更新异常 {date_str}】"
+                    + "；".join(result["errors"])
+                )
+            except Exception as we:
+                logger.error("[FX] 企业微信错误通知发送失败: %s", we)
+        print("错误: 利率抓取存在异常，未上传", file=sys.stderr)
+        return 1
+
+    base_rate_path: Path | None = result["base_rate_path"]
+    current_rate = result["current_rate"]
+    previous_rate = result["previous_rate"]
+
+    # 2. 上传 base_rate 到 SFTP（利率未变化无文件则跳过）
+    if base_rate_path is None:
+        logger.info("[FX] 无 base_rate 文件（利率未变化），跳过 SFTP 上传")
+        print("利率未变化，未生成 base_rate，跳过上传")
+    else:
+        if not sftp_enabled():
+            logger.error(
+                "[FX] 未配置 SFTP（SFTP / SFTP_USER），无法上传 base_rate"
+            )
+            if not args.no_wechat:
+                try:
+                    send_error(
+                        f"【利率更新异常 {date_str}】未配置 SFTP，"
+                        f"无法上传 {base_rate_path.name}"
+                    )
+                except Exception as we:
+                    logger.error("[FX] 企业微信错误通知发送失败: %s", we)
+            print("错误: 未配置 SFTP，无法上传", file=sys.stderr)
+            return 1
+        try:
+            remote_path = upload_rate_file(
+                base_rate_path, date_str, force=args.force,
+            )
+        except Exception as exc:
+            logger.error("[FX] 上传 %s 到 SFTP 失败: %s", base_rate_path.name, exc)
+            if not args.no_wechat:
+                try:
+                    send_error(
+                        f"【利率更新异常 {date_str}】SFTP 上传失败 "
+                        f"({base_rate_path.name}): {exc}"
+                    )
+                except Exception as we:
+                    logger.error("[FX] 企业微信错误通知发送失败: %s", we)
+            print(f"错误: 上传 {base_rate_path.name} 到 SFTP 失败: {exc}", file=sys.stderr)
+            return 1
+        if remote_path is None:
+            logger.info("[FX] %s 远端已存在，未重复上传", base_rate_path.name)
+            print(f"已跳过(远端已存在): {base_rate_path.name}")
+        else:
+            logger.info(
+                "[FX] 已上传到 SFTP: %s -> %s", base_rate_path, remote_path,
+            )
+            print(f"已上传: {base_rate_path} -> {remote_path}")
+
+    # 3. 每次都播报完成通知（成功用 FINISH key）；首次运行无历史利率时不播报
+    if not args.no_wechat:
+        if previous_rate is None:
+            logger.info(
+                "[FX] 无历史利率记录（首次运行），不发送完成播报",
+            )
+        else:
+            text = _build_rate_update_finish_text(current_rate, previous_rate)
+            try:
+                send_finish(text)
+            except Exception as exc:
+                logger.error("[FX] 完成通知发送失败: %s", exc)
+                try:
+                    send_error(
+                        f"【利率更新异常 {date_str}】完成通知发送失败: {exc}"
+                    )
+                except Exception as we:
+                    logger.error("[FX] 企业微信错误通知发送失败: %s", we)
+                return 1
+
+    logger.info("===== 利率更新+上传完成 =====")
+    return 0
+
+
+def rate_update_main() -> None:
+    """fxrate-update 命令入口：只更新利率 → 上传 SFTP → 发送完成播报。"""
+    parser = argparse.ArgumentParser(description="更新港元最优惠利率并上传 SFTP")
+    parser.add_argument(
+        "--date", "-d",
+        help="指定日期 YYYYMMDD，默认今天",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="利率无变化时仍强制生成并上传 base_rate<yymmdd>.xlsx",
+    )
+    parser.add_argument(
+        "--no-wechat",
+        action="store_true",
+        help="不发送企业微信通知（错误与完成报告）",
+    )
+    parser.add_argument(
+        "--log-level",
+        help="日志级别 DEBUG/INFO/WARNING/ERROR，默认 INFO（也可用 LOG_LEVEL）",
+    )
+    parser.add_argument(
+        "--log-dir",
+        help="日志目录，默认 ./logs（也可用 LOG_DIR）",
+    )
+    args = parser.parse_args()
+
+    setup_logging(level=args.log_level, log_dir=args.log_dir, force=True)
+    logger.info(
+        "[FX] 命令行参数(rate-update): date=%s, force=%s, no_wechat=%s, "
+        "log_level=%s",
+        args.date or "(今天)", args.force, args.no_wechat,
+        args.log_level or "(默认 INFO)",
+    )
+    logger.info("[FX] 日志文件: %s", log_file_path() or "(仅控制台)")
+
+    date_str = args.date or dt.date.today().strftime("%Y%m%d")
+    try:
+        _date_display(date_str)
+    except ValueError:
+        logger.error("日期格式不正确 %s (应为 YYYYMMDD)", date_str)
+        print(f"错误: 日期格式不正确 {date_str} (应为 YYYYMMDD)", file=sys.stderr)
+        sys.exit(1)
+
+    sys.exit(_run_rate_update_mode(args, date_str))
 
 
 if __name__ == "__main__":

@@ -1331,3 +1331,148 @@ def process_rate_export(
         "screenshots": screenshots,
         "errors": errors,
     }
+
+
+# ---------------------------------------------------------------------------
+# 仅更新港元最优惠利率（独立命令使用）
+# ---------------------------------------------------------------------------
+
+def _record_prime_in_snapshot(
+    out_dir: Path,
+    date_str: str,
+    prime_rate_data: dict,
+) -> None:
+    """把港元最优惠利率合并写入当日快照，保留快照中已有的其他字段。
+
+    当日快照已存在且有效时只覆盖 prime_rate_data，不清空自定义汇率、
+    交易所汇率等字段；快照不存在或损坏时新建一个最小快照（custom_rows
+    为空，主流程复用时会判定为无效并重新抓取，不影响正常流程）。
+    这样后续日期比较历史利率时能读到本次结果。
+
+    Args:
+        out_dir: 快照所在目录
+        date_str: 目标日期 YYYYMMDD
+        prime_rate_data: fetch_bochk_prime_rate 的返回字典
+    """
+    snapshot_path = _snapshot_path(out_dir, date_str)
+    payload: dict = {}
+    if snapshot_path.exists():
+        try:
+            loaded = json.loads(snapshot_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and loaded.get("date_str") == date_str:
+                payload = loaded
+        except Exception as exc:
+            logger.warning(
+                "[RE] 当日快照读取失败，将重建仅含利率的快照: %s", exc,
+            )
+    if not payload:
+        payload = {
+            "date_str": date_str,
+            "created_at": dt.datetime.now().isoformat(timespec="seconds"),
+            "custom_rows": [],
+            "bochk_hkd_raw": {},
+            "bochk_usd_raw": {},
+            "bochk_fx_raw": {},
+            "bochk_update_times": {},
+            "exchange_rows": [],
+            "hkex_data": {},
+        }
+    payload["prime_rate_data"] = prime_rate_data or {}
+    try:
+        snapshot_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        logger.info("[RE] 港元最优惠利率已写入当日快照: %s", snapshot_path.name)
+    except Exception as exc:
+        logger.warning("[RE] 写入当日快照失败(不影响本次上传): %s", exc)
+
+
+def update_base_rate_only(
+    date_str: str | None = None,
+    output_dir: str | None = None,
+    force: bool = False,
+) -> dict:
+    """只抓取港元最优惠利率，与历史比较，按需生成 base_rate xlsx。
+
+    不抓 BOCHK 牌价、HKEx，不截图、不发邮件、不发 webhook，供独立命令
+    「更新利率 + 上传共享 + 完成通知」使用。每次都重新抓取利率（不复用
+    当日快照的利率），并把抓到的利率合并写入当日快照供后续日期比较。
+
+    Args:
+        date_str: YYYYMMDD 格式日期，None 表示今天
+        output_dir: 输出目录，默认 ./temp
+        force: True 时即使利率无变化也生成 base_rate 文件
+
+    Returns:
+        字典，包含 date_str / date_val / base_rate_path / base_rate_changed /
+        prime_rate_data / current_rate / previous_rate / errors
+    """
+    if date_str is None:
+        date_str = dt.date.today().strftime("%Y%m%d")
+
+    date_val = _date_from_yyyymmdd(date_str)
+    yymmdd = _short_yymmdd(date_str)
+    out_dir = Path(output_dir) if output_dir else Path.cwd() / "temp"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    started_at = dt.datetime.now()
+    errors: list[str] = []
+    logger.info("[RE] 开始单独更新港元最优惠利率: date=%s, force=%s", date_str, force)
+
+    prime_rate_data = _collect_bochk_prime_rate(errors)
+
+    base_rate_path: Path | None = None
+    base_rate_changed = False
+    current_rate: float | None = None
+    previous_rate: float | None = None
+
+    if prime_rate_data:
+        current_rate = _to_float(prime_rate_data.get("rate_percent"))
+        previous_rate = _last_recorded_prime_rate(out_dir, date_str)
+        actual_change = (
+            previous_rate is None
+            or round(current_rate, 6) != round(previous_rate, 6)
+        )
+        base_rate_changed = force or actual_change
+        if base_rate_changed:
+            base_rate_path = out_dir / f"base_rate{yymmdd}.xlsx"
+            _write_base_rate_xlsx(prime_rate_data, base_rate_path)
+            if actual_change:
+                prev_text = (
+                    f"{previous_rate:.5f}%" if previous_rate is not None else "无记录"
+                )
+                reason = f"上次 {prev_text} -> 本次 {current_rate:.5f}%"
+            else:
+                reason = f"强制生成，利率未变化 ({current_rate:.5f}%)"
+            logger.info("[RE] 港元最优惠利率%s，生成: %s", reason, base_rate_path)
+        else:
+            logger.info(
+                "[RE] 港元最优惠利率与上次一致 (%.5f%%)，不生成 base_rate 文件",
+                current_rate,
+            )
+
+        # 记录本次利率到当日快照，供后续日期历史比较（合并，不覆盖其他字段）
+        _record_prime_in_snapshot(out_dir, date_str, prime_rate_data)
+    else:
+        logger.warning("[RE] 未获取到港元最优惠利率，不生成 base_rate 文件")
+
+    elapsed = (dt.datetime.now() - started_at).total_seconds()
+    logger.info(
+        "[RE] 单独更新利率完成: 当前 %s, 上次 %s, 生成文件=%s, 耗时 %.1fs",
+        f"{current_rate:.5f}%" if current_rate is not None else "无",
+        f"{previous_rate:.5f}%" if previous_rate is not None else "无",
+        base_rate_path.name if base_rate_path else "否",
+        elapsed,
+    )
+
+    return {
+        "date_str": date_str,
+        "date_val": date_val,
+        "base_rate_path": base_rate_path,
+        "base_rate_changed": base_rate_changed,
+        "prime_rate_data": prime_rate_data,
+        "current_rate": current_rate,
+        "previous_rate": previous_rate,
+        "errors": errors,
+    }
