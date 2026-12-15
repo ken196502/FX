@@ -1398,7 +1398,8 @@ def _run_rate_update_mode(args: argparse.Namespace, date_str: str) -> int:
     幂等标记逻辑（本地当日文件即「今天是否已生成过」）：
       - 运行前 temp/base_rate<yymmdd>.xlsx 已存在 → 今天已跑过一次，删除
         SFTP 上当日 base_rate 文件（清除待处理标记）、不再上传，避免下游
-        误以为还有待处理利率；
+        误以为还有待处理利率；此分支只读取利率供播报，不生成/改写本地文件，
+        也不写当日快照；
       - 本地当日文件不存在（最新的还是旧日期）→ 抓取利率并强制生成当日
         文件，上传到 SFTP 的 <SFTP_DIR>/<YYYYMMDD>/（--force 时覆盖远端
         同名文件）；
@@ -1420,17 +1421,19 @@ def _run_rate_update_mode(args: argparse.Namespace, date_str: str) -> int:
     local_today = _TEMP_DIR / f"base_rate{yymmdd}.xlsx"
     # 运行前是否已存在当日本地文件：是则代表今天已生成过 → 只清理远端、不重传
     had_local_today = local_today.exists()
+    action = "删除SFTP当日文件(不上传)" if had_local_today else "生成并上传SFTP"
     logger.info(
-        "===== 利率更新+上传开始, date=%s, force=%s, 本地当日文件=%s =====",
-        date_str, args.force, "已存在" if had_local_today else "不存在",
+        "===== 利率更新开始, date=%s, force=%s, 本地当日文件=%s, 本次动作=%s =====",
+        date_str, args.force, "已存在" if had_local_today else "不存在", action,
     )
 
-    # 1. 抓取利率并按需生成 base_rate（异常直接失败，不做兜底）
-    #    本地尚无当日文件时强制生成，保证「未生成新文件则生成兼上传」
+    # 1. 抓取利率供播报；删除分支只读不落地，上传分支强制生成当日文件
+    #    （异常直接失败，不做兜底）
     try:
         result = update_base_rate_only(
             date_str=date_str,
             force=args.force or not had_local_today,
+            write=not had_local_today,
         )
     except Exception as exc:
         logger.error("[FX] 利率更新失败:\n%s", traceback.format_exc())
@@ -1558,7 +1561,7 @@ def _run_rate_update_mode(args: argparse.Namespace, date_str: str) -> int:
                     logger.error("[FX] 企业微信错误通知发送失败: %s", we)
                 return 1
 
-    logger.info("===== 利率更新+上传完成 =====")
+    logger.info("===== 利率更新完成(%s) =====", action)
     return 0
 
 

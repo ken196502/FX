@@ -1342,6 +1342,7 @@ def update_base_rate_only(
     date_str: str | None = None,
     output_dir: str | None = None,
     force: bool = False,
+    write: bool = True,
 ) -> dict:
     """只抓取港元最优惠利率，与历史比较，按需生成 base_rate xlsx。
 
@@ -1353,6 +1354,11 @@ def update_base_rate_only(
         date_str: YYYYMMDD 格式日期，None 表示今天
         output_dir: 输出目录，默认 ./temp
         force: True 时即使利率无变化也生成 base_rate 文件
+        write: False 时只抓取并比较利率，不生成 xlsx、不写当日快照。供
+            「当日已跑过、只需删除 SFTP 当日文件」分支使用，避免产生
+            「生成 base_rate」「写入快照」这类与实际删除动作矛盾的日志。
+            历史利率只取日期早于 date_str 的快照，跳过当日快照的写入
+            不影响 current_rate / previous_rate 的比较结果。
 
     Returns:
         字典，包含 date_str / date_val / base_rate_path / base_rate_changed /
@@ -1385,34 +1391,50 @@ def update_base_rate_only(
             or round(current_rate, 6) != round(previous_rate, 6)
         )
         base_rate_changed = force or actual_change
-        if base_rate_changed:
-            base_rate_path = out_dir / f"base_rate{yymmdd}.xlsx"
-            _write_base_rate_xlsx(prime_rate_data, base_rate_path)
-            if actual_change:
-                prev_text = (
-                    f"{previous_rate:.5f}%" if previous_rate is not None else "无记录"
-                )
-                reason = f"上次 {prev_text} -> 本次 {current_rate:.5f}%"
+        if write:
+            if base_rate_changed:
+                base_rate_path = out_dir / f"base_rate{yymmdd}.xlsx"
+                _write_base_rate_xlsx(prime_rate_data, base_rate_path)
+                if actual_change:
+                    prev_text = (
+                        f"{previous_rate:.5f}%"
+                        if previous_rate is not None else "无记录"
+                    )
+                    reason = f"上次 {prev_text} -> 本次 {current_rate:.5f}%"
+                else:
+                    reason = f"强制生成，利率未变化 ({current_rate:.5f}%)"
+                logger.info("[RE] 港元最优惠利率%s，生成: %s", reason, base_rate_path)
             else:
-                reason = f"强制生成，利率未变化 ({current_rate:.5f}%)"
-            logger.info("[RE] 港元最优惠利率%s，生成: %s", reason, base_rate_path)
-        else:
-            logger.info(
-                "[RE] 港元最优惠利率与上次一致 (%.5f%%)，不生成 base_rate 文件",
-                current_rate,
-            )
+                logger.info(
+                    "[RE] 港元最优惠利率与上次一致 (%.5f%%)，不生成 base_rate 文件",
+                    current_rate,
+                )
 
-        # 记录本次利率到当日快照，供后续日期历史比较（合并，不覆盖其他字段）
-        _record_prime_in_snapshot(out_dir, date_str, prime_rate_data)
+            # 记录本次利率到当日快照，供后续日期历史比较（合并，不覆盖其他字段）
+            _record_prime_in_snapshot(out_dir, date_str, prime_rate_data)
+        else:
+            # 当日已跑过、本次只清理 SFTP：只读取利率用于播报，绝不落地文件
+            logger.info(
+                "[RE] 当日已跑过，仅检查利率，不生成 base_rate 文件、不写快照 "
+                "(当前 %.5f%%，上次 %s)",
+                current_rate,
+                f"{previous_rate:.5f}%" if previous_rate is not None else "无",
+            )
     else:
         logger.warning("[RE] 未获取到港元最优惠利率，不生成 base_rate 文件")
 
     elapsed = (dt.datetime.now() - started_at).total_seconds()
+    if not write:
+        action = "仅检查(不生成不写快照)"
+    elif base_rate_path:
+        action = f"生成文件={base_rate_path.name}"
+    else:
+        action = "生成文件=否"
     logger.info(
-        "[RE] 单独更新利率完成: 当前 %s, 上次 %s, 生成文件=%s, 耗时 %.1fs",
+        "[RE] 单独更新利率完成: 当前 %s, 上次 %s, %s, 耗时 %.1fs",
         f"{current_rate:.5f}%" if current_rate is not None else "无",
         f"{previous_rate:.5f}%" if previous_rate is not None else "无",
-        base_rate_path.name if base_rate_path else "否",
+        action,
         elapsed,
     )
 
