@@ -1349,6 +1349,33 @@ def _run_default_flow(args: argparse.Namespace, date_str: str) -> int:
 # 单独更新利率 + 上传 SFTP + 完成通知（baserate-update）
 # -----------------------------------------------------------------------
 
+def _already_broadcast_unchanged_today() -> bool:
+    """当日日志里是否已经发送过「利率未变化」的完成播报。
+
+    send_finish 成功后本模块会写一条带「利率完成播报已发送」标记的完整文案
+    （兼容早期 DEBUG 级别的「完成报告内容」日志）。以此作为同日幂等依据：
+    当天已播报过未变化、且本次抓取仍未变化时不再重复播报。
+
+    Returns:
+        True 表示当日已播报过未变化；日志路径不可用或读取失败时按 False
+        处理并在日志里显式告警（不静默跳过播报）。
+    """
+    path = log_file_path()
+    if path is None:
+        logger.debug("[FX] 无日志文件，无法判断是否已播报过未变化")
+        return False
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        logger.warning("[FX] 读取当日日志失败，按未播报过处理: %s", exc)
+        return False
+    return any(
+        ("利率完成播报已发送" in line or "完成报告内容" in line)
+        and "监控中银汇率未变化" in line
+        for line in text.splitlines()
+    )
+
+
 def _build_rate_update_finish_text(
     current_rate: float | None,
     previous_rate: float | None,
@@ -1408,7 +1435,8 @@ def _run_rate_update_mode(args: argparse.Namespace, date_str: str) -> int:
     播报：每次运行都走 send_finish（FINISH_REPORT_WEBHOOK_KEY）。上传分支文案
     「监控中银汇率未变化（X%）」/「监控中银利率变化：X%，前值Y%，已上传sftp
     等待恒生同步」；删除分支（当日已跑过）结尾改为「恒生已同步」，不再声称
-    本次上传。首次运行无历史利率时不播报。--no-wechat 时不发通知。
+    本次上传。首次运行无历史利率时不播报。--no-wechat 时不发通知。当日日志
+    已有「监控中银汇率未变化」的发送记录且本次仍未变化时跳过重复播报。
 
     Args:
         args: 命令行参数命名空间（用 force / no_wechat）
@@ -1539,27 +1567,41 @@ def _run_rate_update_mode(args: argparse.Namespace, date_str: str) -> int:
             )
             print(f"已上传: {base_rate_path} -> {remote_path}")
 
-    # 3. 每次都播报完成通知（成功用 FINISH key）；首次运行无历史利率时不播报
+    # 3. 播报完成通知（成功用 FINISH key）；首次运行无历史利率时不播报。
+    #    当日已播报过「未变化」且本次仍未变化时不重复播报。
     if not args.no_wechat:
         if previous_rate is None:
             logger.info(
                 "[FX] 无历史利率记录（首次运行），不发送完成播报",
             )
         else:
-            text = _build_rate_update_finish_text(
-                current_rate, previous_rate, sftp_synced=had_local_today,
+            rate_changed = (
+                current_rate is not None
+                and round(previous_rate, 6) != round(current_rate, 6)
             )
-            try:
-                send_finish(text)
-            except Exception as exc:
-                logger.error("[FX] 完成通知发送失败: %s", exc)
+            if not rate_changed and _already_broadcast_unchanged_today():
+                logger.info(
+                    "[FX] 当日已播报过利率未变化，本次同样未变化，跳过重复播报 "
+                    "(%.5f%%)",
+                    current_rate,
+                )
+            else:
+                text = _build_rate_update_finish_text(
+                    current_rate, previous_rate, sftp_synced=had_local_today,
+                )
                 try:
-                    send_error(
-                        f"【利率更新异常 {date_str}】完成通知发送失败: {exc}"
-                    )
-                except Exception as we:
-                    logger.error("[FX] 企业微信错误通知发送失败: %s", we)
-                return 1
+                    send_finish(text)
+                except Exception as exc:
+                    logger.error("[FX] 完成通知发送失败: %s", exc)
+                    try:
+                        send_error(
+                            f"【利率更新异常 {date_str}】完成通知发送失败: {exc}"
+                        )
+                    except Exception as we:
+                        logger.error("[FX] 企业微信错误通知发送失败: %s", we)
+                    return 1
+                # 成功后落一条完整文案到当日日志，供同日后续运行做幂等判断
+                logger.info("[FX] 利率完成播报已发送: %s", text)
 
     logger.info("===== 利率更新完成(%s) =====", action)
     return 0
