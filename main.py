@@ -1427,9 +1427,9 @@ def _run_rate_update_mode(args: argparse.Namespace, date_str: str) -> int:
         SFTP 上当日 base_rate 文件（清除待处理标记）、不再上传，避免下游
         误以为还有待处理利率；此分支只读取利率供播报，不生成/改写本地文件，
         也不写当日快照；
-      - 本地当日文件不存在（最新的还是旧日期）→ 抓取利率并强制生成当日
-        文件，上传到 SFTP 的 <SFTP_DIR>/<YYYYMMDD>/（--force 时覆盖远端
-        同名文件）；
+      - 本地当日文件不存在 → 抓取利率并与历史比较：只有利率变化（或指定
+        --force）才生成当日文件并上传到 SFTP 的 <SFTP_DIR>/<YYYYMMDD>/
+        （--force 时覆盖远端同名文件）；利率未变化则不生成、不上传；
       - 未配置 SFTP 或删除/上传失败按失败处理，发 send_error、退出码 1。
 
     播报：每次运行都走 send_finish（FINISH_REPORT_WEBHOOK_KEY）。上传分支文案
@@ -1449,18 +1449,21 @@ def _run_rate_update_mode(args: argparse.Namespace, date_str: str) -> int:
     local_today = _TEMP_DIR / f"base_rate{yymmdd}.xlsx"
     # 运行前是否已存在当日本地文件：是则代表今天已生成过 → 只清理远端、不重传
     had_local_today = local_today.exists()
-    action = "删除SFTP当日文件(不上传)" if had_local_today else "生成并上传SFTP"
+    action = (
+        "删除SFTP当日文件(不上传)"
+        if had_local_today else "检查利率，有变化才生成上传"
+    )
     logger.info(
         "===== 利率更新开始, date=%s, force=%s, 本地当日文件=%s, 本次动作=%s =====",
         date_str, args.force, "已存在" if had_local_today else "不存在", action,
     )
 
-    # 1. 抓取利率供播报；删除分支只读不落地，上传分支强制生成当日文件
-    #    （异常直接失败，不做兜底）
+    # 1. 抓取利率与历史比较：删除分支只读不落地；上传分支只在利率变化或
+    #    --force 时生成文件，利率未变化不生成、不上传（异常直接失败）
     try:
         result = update_base_rate_only(
             date_str=date_str,
-            force=args.force or not had_local_today,
+            force=args.force,
             write=not had_local_today,
         )
     except Exception as exc:
@@ -1530,9 +1533,16 @@ def _run_rate_update_mode(args: argparse.Namespace, date_str: str) -> int:
             logger.info("[FX] 当日已跑过，SFTP 上无当日利率文件，无需删除")
             print("当日已跑过: SFTP 上无当日利率文件，未上传")
     else:
-        # 本地当日文件不存在：强制生成后上传（远端同名文件仅在 --force 时覆盖）
-        if base_rate_path is None or not base_rate_path.exists():
-            logger.error("[FX] 本地当日利率文件未生成，无法上传: %s", local_today)
+        # 本地当日文件不存在：只有利率变化（或 --force）生成了文件才上传
+        if base_rate_path is None:
+            logger.info(
+                "[FX] 利率未变化，未生成 base_rate，跳过 SFTP 上传 (date=%s)",
+                date_str,
+            )
+            print("利率未变化: 未生成 base_rate，未上传")
+        elif not base_rate_path.exists():
+            # 声称生成了文件却不存在属于真实异常，不做兜底
+            logger.error("[FX] 本地当日利率文件未生成，无法上传: %s", base_rate_path)
             if not args.no_wechat:
                 try:
                     send_error(
@@ -1542,30 +1552,31 @@ def _run_rate_update_mode(args: argparse.Namespace, date_str: str) -> int:
                     logger.error("[FX] 企业微信错误通知发送失败: %s", we)
             print("错误: 本地当日利率文件未生成，无法上传", file=sys.stderr)
             return 1
-        try:
-            remote_path = upload_rate_file(
-                base_rate_path, date_str, force=args.force,
-            )
-        except Exception as exc:
-            logger.error("[FX] 上传 %s 到 SFTP 失败: %s", base_rate_path.name, exc)
-            if not args.no_wechat:
-                try:
-                    send_error(
-                        f"【利率更新异常 {date_str}】SFTP 上传失败 "
-                        f"({base_rate_path.name}): {exc}"
-                    )
-                except Exception as we:
-                    logger.error("[FX] 企业微信错误通知发送失败: %s", we)
-            print(f"错误: 上传 {base_rate_path.name} 到 SFTP 失败: {exc}", file=sys.stderr)
-            return 1
-        if remote_path is None:
-            logger.info("[FX] %s 远端已存在，未重复上传", base_rate_path.name)
-            print(f"已跳过(远端已存在): {base_rate_path.name}")
         else:
-            logger.info(
-                "[FX] 已上传到 SFTP: %s -> %s", base_rate_path, remote_path,
-            )
-            print(f"已上传: {base_rate_path} -> {remote_path}")
+            try:
+                remote_path = upload_rate_file(
+                    base_rate_path, date_str, force=args.force,
+                )
+            except Exception as exc:
+                logger.error("[FX] 上传 %s 到 SFTP 失败: %s", base_rate_path.name, exc)
+                if not args.no_wechat:
+                    try:
+                        send_error(
+                            f"【利率更新异常 {date_str}】SFTP 上传失败 "
+                            f"({base_rate_path.name}): {exc}"
+                        )
+                    except Exception as we:
+                        logger.error("[FX] 企业微信错误通知发送失败: %s", we)
+                print(f"错误: 上传 {base_rate_path.name} 到 SFTP 失败: {exc}", file=sys.stderr)
+                return 1
+            if remote_path is None:
+                logger.info("[FX] %s 远端已存在，未重复上传", base_rate_path.name)
+                print(f"已跳过(远端已存在): {base_rate_path.name}")
+            else:
+                logger.info(
+                    "[FX] 已上传到 SFTP: %s -> %s", base_rate_path, remote_path,
+                )
+                print(f"已上传: {base_rate_path} -> {remote_path}")
 
     # 3. 播报完成通知（成功用 FINISH key）；首次运行无历史利率时不播报。
     #    当日已播报过「未变化」且本次仍未变化时不重复播报。
