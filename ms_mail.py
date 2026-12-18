@@ -10,11 +10,9 @@ ms_mail.py - 通过 Microsoft Graph API 发送邮件
   MS_CLIENT_ID     - 应用注册的 client ID
   MS_CLIENT_SECRET - 应用注册的 client secret
   SENDER           - 发件邮箱地址
-  FX_RECIEVER      - 收件邮箱地址（完整汇率报告），也支持 FX_RECEIVER 拼写
-  BOC_RECIEVER     - 收件邮箱地址（仅自定义汇率，BOCHK 来源），
+  BOC_RECIEVER     - 收件邮箱地址（BOCHK 汇率报告），
                      也支持 BOC_RECEIVER 拼写
-  FX_CC            - 抄送邮箱地址（完整汇率报告邮件），可选
-  BOC_CC           - 抄送邮箱地址（仅自定义汇率邮件），可选
+  BOC_CC           - 抄送邮箱地址，可选
 
 收件人 / 抄送人环境变量都支持多个邮箱地址，用 , 或 ; 分隔，
 统一转换为 Graph API 的 toRecipients / ccRecipients 列表

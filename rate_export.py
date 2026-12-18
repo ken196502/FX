@@ -2,13 +2,11 @@
 rate_export.py - 汇率整合导出
 ================================
 
-从 BOCHK（中银香港）网站获取港币电汇牌价，参照 TFISF 汇率表
-的公式计算自定义汇率（Bid Mark down / Ask Mark up），
-并从 HKEx 获取交易所印花税率，按模板格式生成两个 xlsx 文件：
+从 BOCHK（中银香港）网站获取牌价与非主要货币汇率表 PDF，参照 TFISF
+汇率表的公式计算自定义汇率（Bid Mark down / Ask Mark up），按模板格式生成：
 
-  1. 自定义汇率yymmdd.xlsx — 来源: BOCHK 港币电汇牌价（按公式计算）
-  2. 交易所汇率yymmdd.xlsx — 来源: 仅 HKEx 印花税率
-  3. base_rateyymmdd.xlsx — 来源: BOCHK 港元最优惠利率页面
+  1. 自定义汇率yymmdd.xlsx — 来源: BOCHK 牌价及汇率表 PDF（按公式计算）
+  2. base_rateyymmdd.xlsx — 来源: BOCHK 港元最优惠利率页面
      （saving_rate 固定 0，prime_rate 为页面利率的小数值，
      vaild_date 是有效期限，固定 20991231）
 
@@ -48,8 +46,8 @@ from web_rates import (
     fetch_bochk_fxrates,
     fetch_bochk_hkdrates,
     fetch_bochk_prime_rate,
+    fetch_bochk_ratesheet,
     fetch_bochk_usdrates,
-    fetch_hkex_stampfx,
 )
 from web_shot import resolve_rate_page_shots
 
@@ -76,6 +74,7 @@ DEFAULT_RATE_PAIR_ORDER: tuple[str, ...] = (
     "CNY/HKD",
     "USD/HKD",
     "USD/CNY",
+    "USD/KRW",
 )
 
 
@@ -179,6 +178,12 @@ BOCHK_USD_PAIR_MAP: dict[str, tuple[str, str]] = {
     "紐元/美元": ("NZD", "USD"),
 }
 
+# BOCHK 非主要货币汇率表(PDF) 币种代码 -> 自定义汇率表中的币对
+# PDF 的牌价口径是「1 USD 兑换若干单位目标货币」，因此固定为 USD/XXX
+RATESHEET_PAIR_MAP: dict[str, str] = {
+    "KRW": "USD/KRW",
+}
+
 # Markdown / Markup 因子配置（参照 TFISF Excel 2026 sheet 公式）
 # key = "FROM/TO", value = (markdown_factor, markup_factor)
 #   L (Bid Mark down) = F * markdown_factor  → 模板 Buy
@@ -191,12 +196,6 @@ MARKDOWN_FACTORS: dict[str, tuple[float, float]] = {
 # 默认因子（未配置的币对）：1.0 表示不加价差，
 # Buy/Sell 直接等于 BOCHK 原始牌价
 DEFAULT_MARKDOWN_FACTOR: tuple[float, float] = (1.0, 1.0)
-
-# HKEx 货币英文名 -> ISO 币种代码
-HKEX_CURRENCY_MAP: dict[str, str] = {
-    "Renminbi": "CNY",
-    "U.S. dollars": "USD",
-}
 
 # 港元最优惠利率导入表（base_rate<yymmdd>.xlsx）
 # 字段名沿用业务模板拼写（vaild_date）
@@ -254,7 +253,7 @@ def _fetch_safe(label: str, errors: list[str], func, *args) -> dict:
     return data
 
 
-# 香港公众假期（用于判断 HKEx 是否开市）。加载失败则回退到仅按工作日判断，
+# 香港公众假期（用于判断香港工作日）。加载失败则回退到仅按工作日判断，
 # 以免依赖缺失导致整个流程崩溃。
 try:
     import holidays as _holidays_lib
@@ -264,23 +263,21 @@ try:
 except Exception:  # pragma: no cover - 依赖缺失时仅按工作日判断
     _HK_HOLIDAYS = None
     logger.warning(
-        "未能加载 holidays 库，将仅按周一至周五判断 HKEx 交易日（不含公众假期）"
+        "未能加载 holidays 库，将仅按周一至周五判断香港工作日（不含公众假期）"
     )
 
 
-def _is_hk_trading_day(date_str: str) -> bool:
-    """判断日期是否为 HKEx 交易日（周一至周五 且非香港公众假期）。
+def _is_hk_business_day(date_str: str) -> bool:
+    """判断日期是否为香港工作日（周一至周五 且非香港公众假期）。
 
-    HKEx 在周末及香港公众假期不发布印花税率，此时取不到当日数据属于
-    正常现象，不应当作错误。
-    中银香港(BOCHK)在假期仍可能提供参考汇率，因此「非交易日」也用于放宽
-    对 BOCHK 的当日校验。
+    中银香港(BOCHK)在假期仍可能提供参考汇率，因此「非工作日」只用于放宽
+    对当日更新时间的校验，不作为错误。
 
     Args:
         date_str: YYYYMMDD 格式日期
 
     Returns:
-        True 表示 HKEx 应当开市并发布当日汇率
+        True 表示香港工作日
     """
     try:
         d = dt.datetime.strptime(date_str, "%Y%m%d").date()
@@ -301,8 +298,8 @@ def _check_update_date(
 ) -> None:
     """校验数据的资料更新时间是否为目标日期，不是当日则记为错误。
 
-    目标日期本身非交易日（周末/香港公众假期）时，HKEx/BOCHK 不会发布
-    当日汇率，此时只记录日志，不算错误。
+    目标日期本身非香港工作日（周末/公众假期）时，BOCHK 不会发布
+    当日牌价，此时只记录日志，不算错误。
 
     Args:
         label: 数据源名称
@@ -327,7 +324,7 @@ def _check_update_date(
         f"{label}: 汇率不是当日的 "
         f"(资料更新时间 {update_time}, 期望日期 {date_str})"
     )
-    if _is_hk_trading_day(date_str):
+    if _is_hk_business_day(date_str):
         errors.append(msg)
         logger.warning("[RE] %s", msg)
     else:
@@ -410,38 +407,44 @@ def _collect_bochk_fx_rates(
     return rates, data.get("update_time", "")
 
 
-def _collect_hkex_rates(date_str: str, errors: list[str]) -> dict:
-    """从 HKEx 网站获取印花税率汇率。
-
-    HKEx 仅在交易日（周一至五且非香港公众假期）发布印花税率，
-    且只取目标日期当天的数据，绝不回退到上一交易日。
-    取不到数据时：交易日记为错误，非交易日属正常现象不记错。
+def _collect_bochk_ratesheet(
+    date_str: str,
+    errors: list[str],
+    save_path: Path | None = None,
+) -> tuple[list[dict], str]:
+    """从 BOCHK 非主要货币汇率表 PDF 获取兑美元牌价。
 
     Args:
-        date_str: YYYYMMDD 格式日期
+        date_str: 目标日期 YYYYMMDD，用于校验 PDF 的生效日期
         errors: 错误信息收集列表
+        save_path: 可选，解析成功后保存 PDF 原件（邮件附件）
 
     Returns:
-        包含 date / rates / xls_url 的字典，可能为空
+        (汇率字典列表, PDF 生效日期字符串)
     """
-    data = _fetch_safe("HKEx 印花税率", errors, fetch_hkex_stampfx, date_str)
-    if not data:
-        # HKEx 在周末及香港公众假期不发布印花税率，属正常现象，不当作错误。
-        if _is_hk_trading_day(date_str):
-            errors.append(f"HKEx: 未获取到印花税率数据 (日期 {date_str})")
-        else:
-            logger.info(
-                "[RE] HKEx 在 %s 非交易日(周末/香港公众假期), "
-                "无印花税率数据, 跳过",
-                date_str,
+    data = _fetch_safe(
+        "BOCHK 非主要货币汇率表(PDF)", errors, fetch_bochk_ratesheet,
+        save_path,
+    )
+    rates = data.get("rates", [])
+    if not rates:
+        errors.append("BOCHK-RATESHEET: 未获取到非主要货币汇率表数据")
+    else:
+        got = {r.get("currency") for r in rates}
+        wanted = [
+            ccy for ccy, pair in RATESHEET_PAIR_MAP.items()
+            if not RATE_PAIRS or pair in RATE_PAIRS
+        ]
+        missing = [ccy for ccy in wanted if ccy not in got]
+        if missing:
+            errors.append(
+                "BOCHK-RATESHEET: PDF 中缺少币种 " + ", ".join(missing)
             )
-        return {}
-
-    # fetch_hkex_stampfx 只返回目标日期当天的数据，取不到就是空，
-    # 不存在「抓到别的日期」的情况，无需再校验日期是否一致。
-    if not data.get("rates"):
-        errors.append(f"HKEx: 印花税率数据为空 (日期 {date_str})")
-    return data
+    _check_update_date(
+        "BOCHK 非主要货币汇率表(PDF)", date_str, data.get("update_time", ""),
+        errors,
+    )
+    return rates, data.get("update_time", "")
 
 
 def _collect_bochk_prime_rate(errors: list[str]) -> dict:
@@ -539,6 +542,51 @@ def _bochk_fx_to_raw_dict(
     return result
 
 
+def _bochk_ratesheet_to_raw_dict(
+    rates: list[dict],
+) -> dict[str, dict[str, float]]:
+    """将 PDF 非主要货币兑美元牌价转为 {币种代码: {"bid": rate, "ask": rate}}。
+
+    PDF 只有单一 Sell 价（1 USD 兑换的目标货币数量），
+    因此 Bid/Ask 同值，后续不加 Mark down / Mark up 因子。
+    只保留 RATESHEET_PAIR_MAP 中配置的币种。
+
+    Args:
+        rates: fetch_bochk_ratesheet 返回的汇率列表
+
+    Returns:
+        {币种代码: {"bid": float, "ask": float}} 字典
+
+    Raises:
+        RuntimeError: 需要的币种牌价缺失或数值非正
+    """
+    result: dict[str, dict[str, float]] = {}
+    if not rates:
+        # 抓取失败已由 _collect_bochk_ratesheet 记入 errors，此处不再抛异常
+        return {}
+    for r in rates:
+        ccy_code = r.get("currency", "")
+        if ccy_code not in RATESHEET_PAIR_MAP:
+            continue
+        sell = _to_float(r.get("sell"))
+        if sell <= 0:
+            raise RuntimeError(
+                f"BOCHK-RATESHEET: {ccy_code} 牌价无效 ({r.get('sell')!r})"
+            )
+        result[ccy_code] = {"bid": sell, "ask": sell}
+
+    wanted = [
+        ccy for ccy, pair in RATESHEET_PAIR_MAP.items()
+        if not RATE_PAIRS or pair in RATE_PAIRS
+    ]
+    missing = [ccy for ccy in wanted if ccy not in result]
+    if missing:
+        raise RuntimeError(
+            "BOCHK-RATESHEET: 缺少需要的币种牌价 " + ", ".join(missing)
+        )
+    return result
+
+
 def _apply_markdown(
     pair_key: str,
     bid: float,
@@ -567,6 +615,7 @@ def _compute_custom_rows(
     bochk_hkd: dict[str, dict[str, float]],
     bochk_usd: dict[str, dict[str, float]],
     bochk_fx: dict[str, dict[str, float]] | None = None,
+    bochk_ratesheet: dict[str, dict[str, float]] | None = None,
 ) -> list[dict]:
     """根据 BOCHK 原始汇率，参照 TFISF Excel 公式计算自定义汇率。
 
@@ -580,13 +629,15 @@ def _compute_custom_rows(
       - 各币种/HKD: 来自 BOCHK 港币电汇牌价
       - USD/CNY 等: 来自 BOCHK 美元电汇牌价
       USD/HKD 不会从美元牌价重复添加（港币牌价已有）
-      - 电汇牌价没有的币种（如 KRW）: 来自 BOCHK 港币现钞牌价，
+      - 电汇牌价没有的币种（如 KRW/HKD）: 来自 BOCHK 港币现钞牌价，
         仅在 RATE_PAIRS 显式配置了该币对时补充
+      - USD/KRW 等: 来自 BOCHK 非主要货币汇率表 PDF，Bid/Ask 同值
 
     Args:
         bochk_hkd: {币种代码: {"bid": F, "ask": H}} 港币电汇牌价字典
         bochk_usd: {"FROM/TO": {"bid": F, "ask": H}} 美元电汇牌价字典
         bochk_fx: {币种代码: {"bid": F, "ask": H}} 港币现钞牌价字典，可选
+        bochk_ratesheet: {币种代码: {"bid": rate, "ask": rate}} PDF 牌价，可选
 
     Returns:
         模板行字典列表，含 from_ccy / to_ccy / unit / buy / sell
@@ -642,35 +693,26 @@ def _compute_custom_rows(
             })
             logger.info("[RE] %s 由 BOCHK 现钞牌价补充", pair_key)
 
-    return rows
+    # 4. 非主要货币兑美元（如 USD/KRW）：来自 BOCHK 汇率表 PDF，
+    #    单一 Sell 价，不加加减点
+    if bochk_ratesheet:
+        for ccy_code, val in bochk_ratesheet.items():
+            pair_key = RATESHEET_PAIR_MAP.get(ccy_code)
+            if not pair_key or pair_key in seen:
+                continue
+            from_ccy, to_ccy = pair_key.split("/", 1)
+            if not _is_pair_allowed(from_ccy, to_ccy):
+                continue
+            seen.add(pair_key)
+            rows.append({
+                "from_ccy": from_ccy,
+                "to_ccy": to_ccy,
+                "unit": 1,
+                "buy": val["bid"],
+                "sell": val["ask"],
+            })
+            logger.info("[RE] %s 由 BOCHK 非主要货币汇率表(PDF) 补充", pair_key)
 
-
-def _hkex_to_rows(data: dict) -> list[dict]:
-    """将 HKEx 印花税率数据转换为模板行格式。
-
-    HKEx 只提供 hkd_rate (中间价)，Buy 和 Sell 均设为该值。
-
-    Args:
-        data: HKEx 返回的数据字典
-
-    Returns:
-        模板行字典列表
-    """
-    rows: list[dict] = []
-    for r in data.get("rates", []):
-        name = r.get("currency", "")
-        ccy_code = HKEX_CURRENCY_MAP.get(name)
-        if not ccy_code:
-            logger.warning("[RE] HKEx 未知货币: %s, 跳过", name)
-            continue
-        rate = r.get("hkd_rate", 0.0)
-        rows.append({
-            "from_ccy": ccy_code,
-            "to_ccy": "HKD",
-            "unit": r.get("unit", 1),
-            "buy": rate,
-            "sell": rate,
-        })
     return rows
 
 
@@ -881,6 +923,14 @@ def _snapshot_path(out_dir: Path, date_str: str) -> Path:
     return out_dir / f"custom_snapshot_{date_str}.json"
 
 
+def _ratesheet_pdf_path(out_dir: Path, date_str: str) -> Path:
+    """当日 BOCHK 非主要货币汇率表 PDF 附件的本地路径。
+
+    文件名带日期，与当日快照同生命周期，方便同日多次运行复用。
+    """
+    return out_dir / f"Ratesheet_ENG_{date_str}.pdf"
+
+
 def _load_snapshot(snapshot_path: Path, date_str: str) -> dict | None:
     """读取当日已生成的自定义汇率快照。
 
@@ -966,14 +1016,13 @@ def _save_snapshot(
     bochk_usd_raw: dict,
     bochk_fx_raw: dict,
     bochk_update_times: dict[str, str],
-    exchange_rows: list[dict] | None = None,
-    hkex_data: dict | None = None,
+    bochk_ratesheet_raw: dict | None = None,
 ) -> None:
     """写入当日汇率快照，供同日后续运行复用。
 
-    除自定义汇率（BOCHK）外，也保存交易所汇率（HKEx）与 HKEx 原始数据，
-    使同日第二次及以后的运行无需再抓这些页面、也不会重复改写 Excel 文件
-    （文件字节保持稳定，SMB「不重复上传」的大小判断才可靠）。
+    保存自定义汇率及 BOCHK 原始牌价，使同日第二次及以后的运行无需再抓
+    这些页面、也不会重复改写 Excel 文件（文件字节保持稳定，
+    SMB「不重复上传」的大小判断才可靠）。
 
     港元最优惠利率由独立的 baserate-update 命令记录到同一快照；本函数
     不抓取利率，写入时会保留快照文件中已有的 prime_rate_data，避免
@@ -986,9 +1035,8 @@ def _save_snapshot(
         bochk_hkd_raw: 港币电汇牌价原始字典
         bochk_usd_raw: 美元电汇牌价原始字典
         bochk_fx_raw: 港币现钞牌价原始字典
-        bochk_update_times: 三个牌价页的资料更新时间
-        exchange_rows: 交易所汇率行列表，未抓取时为空
-        hkex_data: HKEx 原始数据字典（含 xls_url 等），未抓取时为空
+        bochk_update_times: 各牌价来源的资料更新时间
+        bochk_ratesheet_raw: 非主要货币汇率表(PDF) 原始字典
     """
     # 保留 baserate-update 已写入的利率记录，勿用空值覆盖
     prime_rate_data: dict = {}
@@ -1006,9 +1054,8 @@ def _save_snapshot(
         "bochk_hkd_raw": bochk_hkd_raw,
         "bochk_usd_raw": bochk_usd_raw,
         "bochk_fx_raw": bochk_fx_raw,
+        "bochk_ratesheet_raw": bochk_ratesheet_raw or {},
         "bochk_update_times": bochk_update_times,
-        "exchange_rows": exchange_rows or [],
-        "hkex_data": hkex_data or {},
         "prime_rate_data": prime_rate_data,
     }
     try:
@@ -1033,47 +1080,42 @@ def process_rate_export(
     mailbox: str | None = None,
     output_dir: str | None = None,
     send_error_notify: bool = True,
-    include_hkex: bool = True,
     capture_screenshots: bool = True,
     reuse_daily: bool = True,
 ) -> dict:
     """从 BOCHK 获取汇率并按 TFISF Excel 公式计算自定义汇率，生成 xlsx 文件。
 
-    本函数只处理外汇汇率（自定义汇率 + 交易所汇率）；港元最优惠利率已
-    拆到独立的 baserate-update 命令，此处不再抓取、不生成 base_rate 表。
+    本函数只处理外汇汇率（自定义汇率）；港元最优惠利率已拆到独立的
+    baserate-update 命令，此处不抓取、不生成 base_rate 表。
 
-    当日已经跑过一次时，默认复用当日快照中的自定义汇率、交易所汇率与
-    BOCHK 截图：不再抓取 BOCHK，快照里已有交易所汇率时也不再抓取 HKEx、
-    不重复改写 Excel 文件（文件字节保持稳定，SMB「不重复上传」的大小
-    判断才可靠）；只有当日快照不存在（或快照里没有对应数据）时才真正
-    抓取对应页面。写入快照时会保留 baserate-update 记录的利率字段。
+    当日已经跑过一次时，默认复用当日快照中的自定义汇率与 BOCHK 截图：
+    不再抓取 BOCHK，也不重复改写 Excel 文件（文件字节保持稳定，SMB
+    「不重复上传」的大小判断才可靠）；只有当日快照不存在时才真正抓取。
+    写入快照时会保留 baserate-update 记录的利率字段。
 
     Args:
         date_str: YYYYMMDD 格式日期，None 表示今天
         mailbox: 保留兼容，当前未使用
         output_dir: 输出目录，默认 ./temp
         send_error_notify: 出错时是否发送企业微信通知，默认 True
-        include_hkex: 是否抓取 HKEx 印花税率并生成交易所汇率.xlsx，
-            默认 True（完整方案）；False 时只抓 BOCHK，只生成自定义汇率
         capture_screenshots: 是否截图 BOCHK 牌价页面作为邮件附件，
             默认 True；截图失败只记录警告，不影响主流程
-        reuse_daily: 是否复用当日快照（自定义汇率、交易所汇率与截图），
-            默认 True；False 则强制重新抓取 BOCHK / HKEx 并重新生成文件
+        reuse_daily: 是否复用当日快照（自定义汇率与截图），
+            默认 True；False 则强制重新抓取 BOCHK 并重新生成文件
 
     Returns:
         包含以下键的字典：
           - date_str: 日期字符串 YYYYMMDD
           - date_val: dt.date 日期对象
           - custom_path: 自定义汇率 xlsx 文件路径
-          - exchange_path: 交易所汇率 xlsx 文件路径
+          - ratesheet_pdf_path: BOCHK 汇率表 PDF 附件路径，缺失时为 None
           - custom_rows: 自定义汇率行列表
-          - exchange_rows: 交易所汇率行列表
           - bochk_hkd_raw: BOCHK 港币原始汇率字典
           - bochk_usd_raw: BOCHK 美元原始汇率字典
           - bochk_fx_raw: BOCHK 现钞原始汇率字典
-          - bochk_update_times: BOCHK 三个牌价页的资料更新时间
-            {"HKD": ..., "USD": ..., "FX": ...}
-          - hkex_data: HKEx 原始数据字典
+          - bochk_ratesheet_raw: BOCHK 非主要货币汇率表(PDF) 原始字典
+          - bochk_update_times: 各牌价来源的资料更新时间
+            {"HKD": ..., "USD": ..., "FX": ..., "RATESHEET": ...}
           - screenshots: BOCHK 页面截图列表，每项含 label / url / path /
             captured_at（截图时间 YYYY-MM-DD HH:MM）
           - errors: 错误信息列表
@@ -1086,12 +1128,13 @@ def process_rate_export(
 
     out_dir = Path(output_dir) if output_dir else Path.cwd() / "temp"
     out_dir.mkdir(parents=True, exist_ok=True)
+    ratesheet_pdf_path = _ratesheet_pdf_path(out_dir, date_str)
 
     started_at = dt.datetime.now()
     logger.info(
-        "[RE] 开始汇率整合导出, date=%s, 输出目录=%s, include_hkex=%s, "
+        "[RE] 开始汇率整合导出, date=%s, 输出目录=%s, "
         "reuse_daily=%s, capture_screenshots=%s",
-        date_str, out_dir, include_hkex, reuse_daily, capture_screenshots,
+        date_str, out_dir, reuse_daily, capture_screenshots,
     )
     logger.debug(
         "[RE] RATE_PAIRS 白名单: %s",
@@ -1103,7 +1146,8 @@ def process_rate_export(
     # 当日已生成过（如已给 BOC_RECIEVER 发过）则复用，不再抓 BOCHK
     snapshot_path = _snapshot_path(out_dir, date_str)
     snapshot = _load_snapshot(snapshot_path, date_str) if reuse_daily else None
-    # BOCHK 三个牌价页各自的「資料更新於香港時間」，用于声明数据/截图时点
+    # 各牌价来源的更新时间：三个 HTML 页为「資料更新於香港時間」，
+    # 汇率表 PDF 为 Effective Date，用于声明数据时点
     bochk_update_times: dict[str, str] = {}
 
     if snapshot:
@@ -1114,13 +1158,8 @@ def process_rate_export(
         bochk_hkd_raw = snapshot.get("bochk_hkd_raw") or {}
         bochk_usd_raw = snapshot.get("bochk_usd_raw") or {}
         bochk_fx_raw = snapshot.get("bochk_fx_raw") or {}
+        bochk_ratesheet_raw = snapshot.get("bochk_ratesheet_raw") or {}
         bochk_update_times = snapshot.get("bochk_update_times") or {}
-        # 当日快照里的交易所汇率（可能为空：如当天首次以仅 BOCHK 模式跑过）
-        snapshot_exchange_rows = [
-            dict(r) for r in snapshot.get("exchange_rows") or []
-            if isinstance(r, dict)
-        ]
-        snapshot_hkex_data = snapshot.get("hkex_data") or {}
         logger.info(
             "[RE] 复用当日已有自定义汇率(date=%s, 快照 %s，生成于 %s)，"
             "跳过 BOCHK 抓取",
@@ -1139,32 +1178,44 @@ def process_rate_export(
         bochk_fx_raw = _bochk_fx_to_raw_dict(bochk_fx_rates)
         logger.info("[RE] BOCHK-FX: %d 种货币", len(bochk_fx_raw))
 
-        bochk_update_times = {"HKD": upd_hkd, "USD": upd_usd, "FX": upd_fx}
+        bochk_ratesheet_rates, upd_ratesheet = _collect_bochk_ratesheet(
+            date_str, errors, save_path=ratesheet_pdf_path,
+        )
+        bochk_ratesheet_raw = _bochk_ratesheet_to_raw_dict(bochk_ratesheet_rates)
+        logger.info(
+            "[RE] BOCHK-RATESHEET: %d 种货币", len(bochk_ratesheet_raw),
+        )
+
+        bochk_update_times = {
+            "HKD": upd_hkd, "USD": upd_usd, "FX": upd_fx,
+            "RATESHEET": upd_ratesheet,
+        }
 
         custom_rows_raw = _compute_custom_rows(
-            bochk_hkd_raw, bochk_usd_raw, bochk_fx_raw,
+            bochk_hkd_raw, bochk_usd_raw, bochk_fx_raw, bochk_ratesheet_raw,
         )
-        snapshot_exchange_rows = []
-        snapshot_hkex_data = {}
 
-    hkex_data: dict = {}
-    hkex_rows: list[dict] = []
-    if include_hkex:
-        if snapshot_exchange_rows:
-            # 当日快照里已有交易所汇率：直接复用，不重复抓取 HKEx，
-            # 也不重复改写 Excel（文件字节稳定，「不重复上传」才可靠）
-            hkex_rows = [dict(r) for r in snapshot_exchange_rows]
-            hkex_data = dict(snapshot_hkex_data)
+    # 复用当日快照时，PDF 附件文件可能被清理；只补抓 PDF 并核对牌价，
+    # 与快照不一致则记错，不拿旧表格配新附件发送。
+    if not ratesheet_pdf_path.exists():
+        if snapshot and bochk_ratesheet_raw:
             logger.info(
-                "[RE] 复用当日快照中的交易所汇率(%d 条)，跳过 HKEx 抓取",
-                len(hkex_rows),
+                "[RE] 当日汇率表 PDF 附件缺失，仅补抓 PDF: %s",
+                ratesheet_pdf_path.name,
             )
+            fresh_rates, _ = _collect_bochk_ratesheet(
+                date_str, errors, save_path=ratesheet_pdf_path,
+            )
+            fresh_raw = _bochk_ratesheet_to_raw_dict(fresh_rates)
+            for ccy, val in bochk_ratesheet_raw.items():
+                fresh_bid = fresh_raw.get(ccy, {}).get("bid")
+                if fresh_bid != val["bid"]:
+                    errors.append(
+                        "BOCHK-RATESHEET: 补抓的 PDF 汇率与当日快照不一致 "
+                        f"({ccy}: {fresh_bid} vs {val['bid']})"
+                    )
         else:
-            hkex_data = _collect_hkex_rates(date_str, errors)
-            hkex_rows = _hkex_to_rows(hkex_data)
-            logger.info("[RE] HKEx: %d 条汇率", len(hkex_rows))
-    else:
-        logger.info("[RE] 仅 BOCHK 模式: 跳过 HKEx 印花税率抓取")
+            logger.info("[RE] 本次未取到汇率表 PDF 原件，邮件将不附该文件")
 
     custom_rows = _filter_rows(custom_rows_raw)
     custom_rows = _sort_rows(custom_rows)
@@ -1173,13 +1224,10 @@ def process_rate_export(
     if missing:
         msg = (
             "RATE_PAIRS 中配置的币对未取到数据: " + ", ".join(missing) +
-            "（BOCHK 电汇/美元/现钞牌价均无该币对）"
+            "（BOCHK 电汇/美元/现钞牌价及非主要货币汇率表 PDF 均无该币对）"
         )
         errors.append(msg)
         logger.warning("[RE] %s", msg)
-
-    exchange_rows = _filter_rows(hkex_rows)
-    exchange_rows = _sort_rows(exchange_rows)
 
     custom_path = out_dir / f"自定义汇率{yymmdd}.xlsx"
     if snapshot:
@@ -1194,41 +1242,8 @@ def process_rate_export(
             snapshot_path, date_str, custom_rows,
             bochk_hkd_raw, bochk_usd_raw, bochk_fx_raw,
             bochk_update_times,
-            exchange_rows=exchange_rows, hkex_data=hkex_data,
+            bochk_ratesheet_raw=bochk_ratesheet_raw,
         )
-
-    # 仅在有实际交易所汇率时生成交易所汇率.xlsx（非交易日/HKEx 无数据时
-    # 不生成该文件，也不作为附件发送，避免误导）。
-    # 复用当日快照时保留已生成的文件不重写（字节稳定，避免同日重复上传）；
-    # 文件缺失或本次为全新抓取（含 --no-reuse）时才写。
-    exchange_path = None
-    if exchange_rows:
-        exchange_path = out_dir / f"交易所汇率{yymmdd}.xlsx"
-        if not snapshot or not exchange_path.exists():
-            _write_xlsx(exchange_rows, exchange_path, date_val)
-            logger.info(
-                "[RE] 生成交易所汇率: %s (%d 行)", exchange_path, len(exchange_rows)
-            )
-        else:
-            logger.info(
-                "[RE] 复用交易所汇率文件: %s (%d 行)",
-                exchange_path, len(exchange_rows),
-            )
-    else:
-        logger.info(
-            "[RE] 无交易所汇率数据(HKEx 无数据/非交易日), 不生成交易所汇率.xlsx"
-        )
-
-    # 当日快照此前没有交易所汇率（如当天首次以仅 BOCHK 模式跑过）时，
-    # 本次抓到了就补存进快照
-    if snapshot and not snapshot_exchange_rows and exchange_rows:
-        _save_snapshot(
-            snapshot_path, date_str, custom_rows,
-            bochk_hkd_raw, bochk_usd_raw, bochk_fx_raw,
-            bochk_update_times,
-            exchange_rows=exchange_rows, hkex_data=hkex_data,
-        )
-        logger.info("[RE] 新增数据已补入当日快照: %s", snapshot_path.name)
 
     # BOCHK 页面截图（作为邮件附件，供人工核对当时页面数字）
     # 当日已截过的页面直接复用，只对缺失的补截图；截图失败只告警
@@ -1262,22 +1277,23 @@ def process_rate_export(
     else:
         logger.info("[RE] 汇率整合导出完成，本次无数据异常")
     logger.info(
-        "[RE] 汇总: 自定义 %d 行, 交易所 %d 行, 截图 %d 张, 耗时 %.1fs",
-        len(custom_rows), len(exchange_rows), len(screenshots), elapsed,
+        "[RE] 汇总: 自定义 %d 行, 截图 %d 张, 耗时 %.1fs",
+        len(custom_rows), len(screenshots), elapsed,
     )
 
     return {
         "date_str": date_str,
         "date_val": date_val,
         "custom_path": custom_path,
-        "exchange_path": exchange_path,
+        "ratesheet_pdf_path": (
+            ratesheet_pdf_path if ratesheet_pdf_path.exists() else None
+        ),
         "custom_rows": custom_rows,
-        "exchange_rows": exchange_rows,
         "bochk_hkd_raw": bochk_hkd_raw,
         "bochk_usd_raw": bochk_usd_raw,
         "bochk_fx_raw": bochk_fx_raw,
+        "bochk_ratesheet_raw": bochk_ratesheet_raw,
         "bochk_update_times": bochk_update_times,
-        "hkex_data": hkex_data,
         "screenshots": screenshots,
         "errors": errors,
     }
@@ -1294,8 +1310,8 @@ def _record_prime_in_snapshot(
 ) -> None:
     """把港元最优惠利率合并写入当日快照，保留快照中已有的其他字段。
 
-    当日快照已存在且有效时只覆盖 prime_rate_data，不清空自定义汇率、
-    交易所汇率等字段；快照不存在或损坏时新建一个最小快照（custom_rows
+    当日快照已存在且有效时只覆盖 prime_rate_data，不清空自定义汇率等
+    字段；快照不存在或损坏时新建一个最小快照（custom_rows
     为空，主流程复用时会判定为无效并重新抓取，不影响正常流程）。
     这样后续日期比较历史利率时能读到本次结果。
 
@@ -1324,8 +1340,6 @@ def _record_prime_in_snapshot(
             "bochk_usd_raw": {},
             "bochk_fx_raw": {},
             "bochk_update_times": {},
-            "exchange_rows": [],
-            "hkex_data": {},
         }
     payload["prime_rate_data"] = prime_rate_data or {}
     try:
@@ -1346,7 +1360,7 @@ def update_base_rate_only(
 ) -> dict:
     """只抓取港元最优惠利率，与历史比较，按需生成 base_rate xlsx。
 
-    不抓 BOCHK 牌价、HKEx，不截图、不发邮件、不发 webhook，供独立命令
+    不抓 BOCHK 牌价，不截图、不发邮件、不发 webhook，供独立命令
     「更新利率 + 上传共享 + 完成通知」使用。每次都重新抓取利率（不复用
     当日快照的利率），并把抓到的利率合并写入当日快照供后续日期比较。
 

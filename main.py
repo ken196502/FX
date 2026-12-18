@@ -18,18 +18,14 @@ main.py - FX 汇率邮件发送入口
     单文件 5MB 后轮转，保留 10 份）。可用 --log-level / --log-dir，
     或环境变量 LOG_LEVEL / LOG_DIR / LOG_FILE_PREFIX 调整。
 
-收件人（环境变量，可选；决定邮件发给谁，也决定抓取范围）：
-    FX_RECIEVER / FX_RECEIVER  - 完整方案：自定义汇率 + 交易所汇率（含 HKEx 校验）
-    BOC_RECIEVER / BOC_RECEIVER - 仅自定义汇率（只抓 BOCHK，不抓 HKEx，不校验交易所汇率）
+收件人（环境变量，可选）：
+    BOC_RECIEVER / BOC_RECEIVER - 唯一的汇率邮件收件人（来源 BOCHK）
     两种拼写均支持；多个邮箱可用逗号、分号或空格分隔，如
-    FX_RECEIVER="a@xx.com;b@xx.com"。
-    两者都配置时，一次运行会给两边各发一封：FX_RECIEVER 收完整报告
-    （两个附件一封邮件），BOC_RECIEVER 只收自定义汇率部分。
-    都没配置时只上传 SMB、不发邮件（此时银行和交易所汇率都会抓）。
+    BOC_RECEIVER="a@xx.com;b@xx.com"。未配置时只上传 SMB、不发邮件。
 
 SFTP 上传（环境变量，可选）：
     SFTP=host[:port] / SFTP_DIR / SFTP_USER / SFTP_PWD
-    给 BOC_RECIEVER 发出「仅自定义汇率」邮件后，会把该 Excel 同步上传到
+    给 BOC_RECIEVER 发出汇率邮件后，会把该 Excel 同步上传到
     <SFTP_DIR>/<YYYYMMDD>/ 下（目录不存在自动创建）。
     港元最优惠利率表 base_rate<yymmdd>.xlsx 不由本流程处理，改由独立的
     baserate-update 命令生成并上传到同一日期目录。
@@ -41,8 +37,7 @@ SFTP 上传（环境变量，可选）：
     默认层级由 sftp_upload.DEFAULT_TREE_DEPTH 决定，可用 --sftp-depth N 覆盖。
 
 抄送（环境变量，可选，多个地址用 , 或 ; 分隔）：
-    FX_CC   - 完整汇率报告邮件（FX_RECIEVER 那封）的抄送人
-    BOC_CC  - 仅自定义汇率邮件（BOC_RECIEVER 那封）的抄送人
+    BOC_CC  - 汇率邮件（发给 BOC_RECIEVER 那封）的抄送人
     未配置时不抄送；抄送地址与收件人相同时会自动去重，不会重复收到。
 
 SMB 上传（默认流程，可选）：
@@ -51,50 +46,35 @@ SMB 上传（默认流程，可选）：
     <SMB_REMOTE_DIR>/<YYYY>/<YYYYMMDD>/ 下，远端已存在同大小同名文件时跳过，
     不重复上传；当天还没抓取过时会先尝试抓取。未配置 SMB 时只在本地生成
     Excel，不上传（此时所有本地文件按「未上传过」处理，照常发邮件）。
-    邮件闸门：只有本轮真正上传过的文件才会触发邮件——
-    检测到 BOC_RECIEVER 时自定义汇率上传后就发「仅自定义汇率」邮件，
-    已经上传过（本轮跳过）就不发；检测到 FX_RECIEVER 时两个文件都上传
-    （跳过已上传）后，把两个附件放一起发一封邮件。
+    邮件闸门：只有本轮真正上传过自定义汇率 Excel 才触发邮件——
+    已经上传过（本轮跳过）就不发。
 
 流程（默认流程）：
-    1. 当天还没有生成过汇率 Excel 时，先尝试抓取——检测到 FX_RECIEVER
-       （或未配置任何收件人）时银行（BOCHK）和交易所（HKEx）都抓；只有
-       BOC_RECIEVER 时只抓银行。本流程只处理外汇汇率，不抓港元最优惠利率、
+    1. 当天还没有生成过汇率 Excel 时，先抓取 BOCHK 牌价及非主要货币
+       汇率表 PDF，生成自定义汇率 xlsx。本流程不抓港元最优惠利率、
        不生成 base_rate（由 baserate-update 命令单独处理）；
-    2. 已配置 SMB 时把当天已抓取的汇率 Excel 上传到
-       <SMB_REMOTE_DIR>/<YYYY>/<YYYYMMDD>/，远端已存在同大小同名文件时跳过，
-       不重复上传；
-    3. 按「没有上传过的才发邮件」发邮件：
-       - BOC_RECIEVER：自定义汇率本轮新上传过才发「仅自定义汇率」邮件
-         （并发往 SFTP）；已经上传过就不发；
-       - FX_RECIEVER：自定义/交易所只要有一个本轮新上传过，就把两个附件
-         放一起发一封邮件；无交易所汇率时不发，避免误导；
-    4. 未配置 SMB 时只在本地生成 Excel，不上传，按原行为发邮件。
+    2. 已配置 SMB 时把当天已抓取的 Excel 上传到
+       <SMB_REMOTE_DIR>/<YYYY>/<YYYYMMDD>/，远端已存在同大小同名文件时跳过；
+    3. 自定义汇率本轮新上传过（未配 SMB 则视为新上传）才发一封邮件给
+       BOC_RECIEVER，附件为 xlsx + BOCHK 截图 + 汇率表 PDF，并把 xlsx
+       上传到 SFTP；已经上传过则不发；
+    4. 未配置 SMB 时只在本地生成 Excel，不上传，照常发邮件。
 
 当日复用：
     自定义汇率（含 自定义汇率yymmdd.xlsx 与 BOCHK 页面截图）以日期为维度
     缓存到输出目录（默认 ./temp/custom_snapshot_yyyymmdd.json）。
     同一天第二次及之后的运行（如先上传过、再发邮件）会直接复用当日的
-    自定义汇率、交易所汇率与截图，不再抓取 BOCHK / HKEx，也不会重复
-    改写 Excel 文件（保证同日多次运行时文件字节稳定，「已上传」判断可靠）；
+    自定义汇率与截图，不再抓取 BOCHK，也不会重复改写 Excel 文件
+    （保证同日多次运行时文件字节稳定，「已上传」判断可靠）；
     只有当日尚无缓存时才真正抓取并截图。
     需要强制重新抓取时用 --no-reuse。
     当日截图会被保留到下一日运行的清理阶段，以便同日多次运行复用。
 
 异常策略：
     正常时只发汇率邮件，不发企业微信 webhook；
-    出现 BOCHK 等关键数据异常（网页打不开 / 汇率获取不到 / 汇率不是当日）时，
-    不上传、不发汇率邮件，只发送企业微信错误通知 + 一封【错误报告】邮件
-    （发给 BOC_RECIEVER），并以退出码 1 结束；
-    HKEx 异常不影响自定义汇率的上传与 BOC 邮件，只是不给 FX_RECIEVER
-    发邮件，退出码仍为 1。
-
-发送机制：
-    每次抓取后都会检查是否取到交易所汇率（HKEx 印花税率）。
-    没有交易所汇率时（如周末 / 香港公众假期，HKEx 不发布当日汇率），
-    本次不给 FX_RECIEVER 发送任何邮件（包括汇率报告和错误报告），
-    避免发出无交易所汇率的邮件造成误导；BOC_RECIEVER 的自定义汇率
-    邮件不受影响，仍照常发送。
+    出现 BOCHK / 汇率表 PDF 等关键数据异常（网页打不开 / 汇率获取不到 /
+    汇率不是当日）时，不上传、不发汇率邮件，只发企业微信错误通知 +
+    一封【错误报告】邮件（发给 BOC_RECIEVER），并以退出码 1 结束。
 """
 
 from __future__ import annotations
@@ -126,14 +106,15 @@ from sftp_upload import (
 from rate_export import (
     DEFAULT_MARKDOWN_FACTOR,
     MARKDOWN_FACTORS,
+    RATESHEET_PAIR_MAP,
     process_rate_export,
     update_base_rate_only,
 )
 from web_rates import (
     BOCHK_FXRATES_PAGE,
     BOCHK_HKDRATES_PAGE,
+    BOCHK_RATESHEET_PDF,
     BOCHK_USDRATES_PAGE,
-    HKEX_STAMPFX_URL,
 )
 from web_shot import cleanup_previous_shots, shot_captured_times
 
@@ -211,20 +192,15 @@ def _link(url: str, text: str | None = None) -> str:
     )
 
 
-def _build_sources_html(result: dict, include_exchange: bool = True) -> str:
+def _build_sources_html(result: dict) -> str:
     """构建「数据来源」区块，列出各数据项的来源页面 URL。
 
     Args:
         result: process_rate_export 返回的结果字典
-        include_exchange: 是否列出交易所汇率（HKEx）来源
 
     Returns:
         HTML 片段字符串
     """
-    hkex_data = result.get("hkex_data") or {}
-    xls_url = hkex_data.get("xls_url", "")
-    hkex_date = hkex_data.get("date", "")
-
     sources: list[tuple[str, str, str]] = [
         (
             "自定义汇率（F/H，各币种兑港元）",
@@ -238,7 +214,22 @@ def _build_sources_html(result: dict, include_exchange: bool = True) -> str:
         ),
     ]
 
-    # 电汇牌价没有、靠现钞牌价补充的币种（如 KRW）
+    # 非主要货币兑美元：来自 BOCHK 汇率表 PDF（如 USD/KRW）
+    bochk_ratesheet_raw = result.get("bochk_ratesheet_raw") or {}
+    ratesheet_pairs = [
+        pair for ccy, pair in RATESHEET_PAIR_MAP.items()
+        if ccy in bochk_ratesheet_raw
+    ]
+    if ratesheet_pairs:
+        sources.append(
+            (
+                f"自定义汇率（{'、'.join(ratesheet_pairs)}，非主要货币兑美元）",
+                BOCHK_RATESHEET_PDF,
+                "中銀香港 — 非主要貨幣兌美元匯率表 (PDF)",
+            )
+        )
+
+    # 电汇牌价没有、靠现钞牌价补充的币种（如 KRW/HKD）
     bochk_hkd_raw = result.get("bochk_hkd_raw") or {}
     bochk_fx_raw = result.get("bochk_fx_raw") or {}
     fx_only_ccys = sorted(
@@ -257,19 +248,6 @@ def _build_sources_html(result: dict, include_exchange: bool = True) -> str:
                 "中銀香港 — 各類貨幣兌港元現鈔牌價",
             )
         )
-
-    if include_exchange:
-        sources.append(
-            (
-                "交易所汇率（印花税率）",
-                HKEX_STAMPFX_URL,
-                "HKEx — 用於計算印花稅的匯率",
-            )
-        )
-    if xls_url and include_exchange:
-        label = f"HKEx — 印花税率 Excel 文件（{hkex_date}）" if hkex_date \
-            else "HKEx — 印花税率 Excel 文件"
-        sources.append(("交易所汇率（原始数据文件）", xls_url, label))
 
     parts: list[str] = []
     parts.append("<h3 style='color: #2c3e50;'>数据来源</h3>")
@@ -293,32 +271,24 @@ def _build_sources_html(result: dict, include_exchange: bool = True) -> str:
     return "".join(parts)
 
 
-def _build_email_html(
-    result: dict,
-    include_exchange: bool = True,
-    errors: list[str] | None = None,
-) -> str:
-    """构建邮件 HTML 正文，包含公式说明和计算结果。
+def _build_email_html(result: dict) -> str:
+    """构建自定义汇率邮件 HTML 正文，包含公式说明和计算结果。
 
     Args:
         result: process_rate_export 返回的结果字典
-        include_exchange: 是否包含交易所汇率（HKEx）区块，
-            False 时只展示自定义汇率部分
-        errors: 覆盖正文顶部的异常提示列表，None 则用 result["errors"]
 
     Returns:
         HTML 格式的邮件正文
     """
-    date_str = result["date_str"]
     date_val = result["date_val"]
     custom_rows = result["custom_rows"]
-    exchange_rows = result["exchange_rows"]
     bochk_hkd_raw = result["bochk_hkd_raw"]
     bochk_usd_raw = result["bochk_usd_raw"]
     bochk_fx_raw = result.get("bochk_fx_raw") or {}
+    bochk_ratesheet_raw = result.get("bochk_ratesheet_raw") or {}
     # 各牌价页截图的抓取时间，用于标明每行汇率的获取时间
     shot_times = shot_captured_times(result.get("screenshots"))
-    errors = result["errors"] if errors is None else errors
+    errors = result["errors"]
 
     date_display = date_val.strftime("%Y-%m-%d")
 
@@ -382,11 +352,15 @@ def _build_email_html(
         pair_key = f"{row['from_ccy']}/{row['to_ccy']}"
         raw, src_page, src_key = _find_raw_rate(
             pair_key, bochk_hkd_raw, bochk_usd_raw, bochk_fx_raw,
+            bochk_ratesheet_raw,
         )
         f_val = raw.get("bid", 0.0) if raw else 0.0
         h_val = raw.get("ask", 0.0) if raw else 0.0
-        # 获取时间直接取该来源页截图的抓取时间，保证与附件截图一致
-        got_at = shot_times.get(src_key, "") or "—"
+        # 获取时间优先取来源页截图的抓取时间；PDF 无截图，展示其生效日期
+        got_at = shot_times.get(src_key, "") or (
+            (result.get("bochk_update_times") or {}).get(src_key, "")
+            if src_key == "RATESHEET" else ""
+        ) or "—"
         md, mu = MARKDOWN_FACTORS.get(pair_key, DEFAULT_MARKDOWN_FACTOR)
         # 因子为 1 时 Buy/Sell 就是 BOCHK 原始牌价，展示计算过程没有意义
         if md == 1.0 and mu == 1.0:
@@ -418,46 +392,11 @@ def _build_email_html(
         )
     parts.append("</table>")
 
-    # 仅自定义汇率邮件：不输出交易所汇率章节（主题已注明「仅自定义汇率」）
-    if not include_exchange:
-        parts.append(_build_sources_html(result, include_exchange=False))
-        parts.append(_build_attachments_html(result, include_exchange=False))
-        parts.append(_build_signature_html())
-        parts.append("</body></html>")
-        return "".join(parts)
-
-    # 交易所汇率
-    parts.append("<h3 style='color: #2c3e50;'>交易所汇率（HKEx 印花税率）</h3>")
-    if exchange_rows:
-        parts.append(
-            "<table style='border-collapse: collapse; width: 100%; margin: 10px 0;'>"
-            "<tr style='background: #fadbd8;'>"
-            "<th style='border: 1px solid #ddd; padding: 8px;'>源币种</th>"
-            "<th style='border: 1px solid #ddd; padding: 8px;'>目标币种</th>"
-            "<th style='border: 1px solid #ddd; padding: 8px;'>单位</th>"
-            "<th style='border: 1px solid #ddd; padding: 8px;'>Buy</th>"
-            "<th style='border: 1px solid #ddd; padding: 8px;'>Sell</th>"
-            "</tr>"
-        )
-        for row in exchange_rows:
-            parts.append(
-                f"<tr>"
-                f"<td style='border: 1px solid #ddd; padding: 8px;'>{row['from_ccy']}</td>"
-                f"<td style='border: 1px solid #ddd; padding: 8px;'>{row['to_ccy']}</td>"
-                f"<td style='border: 1px solid #ddd; padding: 8px;'>{row['unit']}</td>"
-                f"<td style='border: 1px solid #ddd; padding: 8px;'>{row['buy']:.7f}</td>"
-                f"<td style='border: 1px solid #ddd; padding: 8px;'>{row['sell']:.7f}</td>"
-                f"</tr>"
-            )
-        parts.append("</table>")
-    else:
-        parts.append("<p style='color: #999;'>无交易所汇率数据</p>")
-
     # 数据来源
-    parts.append(_build_sources_html(result, include_exchange=include_exchange))
+    parts.append(_build_sources_html(result))
 
     # 附件说明
-    parts.append(_build_attachments_html(result, include_exchange=include_exchange))
+    parts.append(_build_attachments_html(result))
 
     parts.append(_build_signature_html())
     parts.append("</body></html>")
@@ -465,15 +404,11 @@ def _build_email_html(
     return "".join(parts)
 
 
-def _build_attachments_html(
-    result: dict,
-    include_exchange: bool = True,
-) -> str:
-    """构建「附件」区块，列出本次邮件附带的 xlsx 文件名。
+def _build_attachments_html(result: dict) -> str:
+    """构建「附件」区块，列出本次邮件附带的 xlsx / PDF 文件名。
 
     Args:
         result: process_rate_export 返回的结果字典
-        include_exchange: 是否列出交易所汇率附件
 
     Returns:
         HTML 片段字符串
@@ -484,8 +419,12 @@ def _build_attachments_html(
         "<ul>",
         f"<li>自定义汇率{yymmdd}.xlsx — BOCHK 来源，按公式计算</li>",
     ]
-    if include_exchange and result.get("exchange_path"):
-        parts.append(f"<li>交易所汇率{yymmdd}.xlsx — HKEx 印花税率</li>")
+    ratesheet_pdf = result.get("ratesheet_pdf_path")
+    if ratesheet_pdf and Path(ratesheet_pdf).exists():
+        parts.append(
+            f"<li>{Path(ratesheet_pdf).name} — "
+            "BOCHK 非主要货币汇率表 PDF 原件（USD/KRW 来源）</li>"
+        )
     shots = result.get("screenshots") or []
     for shot in shots:
         captured = shot.get("captured_at", "")
@@ -581,7 +520,9 @@ def _build_error_email_html(
     parts.append("<h3 style='color: #2c3e50;'>数据来源</h3><ul>")
     parts.append(f"<li>{_link(BOCHK_HKDRATES_PAGE, 'BOCHK 港币电汇牌价')}</li>")
     parts.append(f"<li>{_link(BOCHK_USDRATES_PAGE, 'BOCHK 美元电汇牌价')}</li>")
-    parts.append(f"<li>{_link(HKEX_STAMPFX_URL, 'HKEx 印花税率')}</li>")
+    parts.append(
+        f"<li>{_link(BOCHK_RATESHEET_PDF, 'BOCHK 非主要货币汇率表 (PDF)')}</li>"
+    )
     parts.append("</ul>")
 
     if traceback_text:
@@ -607,22 +548,27 @@ def _find_raw_rate(
     bochk_hkd: dict[str, dict[str, float]],
     bochk_usd: dict[str, dict[str, float]],
     bochk_fx: dict[str, dict[str, float]] | None = None,
+    bochk_ratesheet: dict[str, dict[str, float]] | None = None,
 ) -> tuple[dict[str, float] | None, str, str]:
     """从 BOCHK 原始汇率字典中查找指定币种对的汇率、来源页与来源标识。
 
-    依次在港币电汇牌价、美元电汇牌价、港币现钞牌价中查找。
+    依次在港币电汇牌价、美元电汇牌价、港币现钞牌价、
+    非主要货币汇率表(PDF) 中查找。
 
     Args:
         pair_key: 币种对字符串，如 "CNY/HKD" 或 "USD/CNY"
         bochk_hkd: 港币电汇牌价字典 {币种代码: {"bid": F, "ask": H}}
         bochk_usd: 美元电汇牌价字典 {"FROM/TO": {"bid": F, "ask": H}}
         bochk_fx: 港币现钞牌价字典 {币种代码: {"bid": F, "ask": H}}，可选
+        bochk_ratesheet: 非主要货币汇率表(PDF) 字典
+            {币种代码: {"bid": rate, "ask": rate}}，可选
 
     Returns:
         ({"bid": float, "ask": float} 或 None, 来源页, 来源标识)
-        来源页取值："电汇" / "现钞" / "—"（未找到）
-        来源标识取值 "HKD" / "USD" / "FX" / ""，用于匹配页面截图的
-        抓取时间，其中 "HKD" / "USD" 均为电汇页
+        来源页取值："电汇" / "现钞" / "汇率表(PDF)" / "—"（未找到）
+        来源标识取值 "HKD" / "USD" / "FX" / "RATESHEET" / ""，
+        用于匹配页面截图的抓取时间或 PDF 的生效日期，
+        其中 "HKD" / "USD" 均为电汇页
     """
     from_ccy, to_ccy = pair_key.split("/", 1)
     if to_ccy == "HKD" and from_ccy in bochk_hkd:
@@ -631,6 +577,8 @@ def _find_raw_rate(
         return bochk_usd[pair_key], "电汇", "USD"
     if bochk_fx and to_ccy == "HKD" and from_ccy in bochk_fx:
         return bochk_fx[from_ccy], "现钞", "FX"
+    if bochk_ratesheet and from_ccy == "USD" and to_ccy in bochk_ratesheet:
+        return bochk_ratesheet[to_ccy], "汇率表(PDF)", "RATESHEET"
     return None, "—", ""
 
 
@@ -686,8 +634,7 @@ def _cleanup_old_screenshots(date_str: str) -> None:
     """删除历史日期的 BOCHK 页面截图。
 
     截图只是邮件的临时附件，但当日截图需要保留到当日所有邮件发完，
-    供同日后续运行复用（如 FX_RECIEVER 复用当日已给 BOC_RECIEVER
-    发过的截图），因此只在每次运行开始时清理早于目标日期的 png，
+    供同日后续运行复用，因此只在每次运行开始时清理早于目标日期的 png，
     避免长期堆积。删除失败只记录警告。
 
     Args:
@@ -701,6 +648,31 @@ def _cleanup_old_screenshots(date_str: str) -> None:
     if removed:
         logger.info(
             "[FX] 已清理 %d 个历史日期(%s 之前)的 BOCHK 截图", removed, date_str,
+        )
+
+
+def _cleanup_old_ratesheet_pdfs(date_str: str) -> None:
+    """删除早于目标日期的 BOCHK 汇率表 PDF 附件。
+
+    PDF 与截图一样是邮件临时附件，当日文件需保留供同日多次运行复用，
+    因此只清理历史日期的文件。删除失败只记警告。
+    """
+    prefix = "Ratesheet_ENG_"
+    removed = 0
+    for path in _TEMP_DIR.glob(f"{prefix}*.pdf"):
+        file_date = path.stem[len(prefix):]
+        if not (file_date.isdigit() and len(file_date) == 8):
+            continue
+        if file_date >= date_str:
+            continue
+        try:
+            path.unlink()
+            removed += 1
+        except OSError as exc:
+            logger.warning("[FX] 清理历史汇率表 PDF 失败 (%s): %s", path.name, exc)
+    if removed:
+        logger.info(
+            "[FX] 已清理 %d 个历史日期(%s 之前)的汇率表 PDF", removed, date_str,
         )
 
 
@@ -740,7 +712,7 @@ def _upload_boc_excel_to_sftp(
     date_str: str,
     force: bool = False,
 ) -> None:
-    """把仅自定义汇率（BOC）的 Excel 上传到 SFTP 的日期目录下。
+    """把自定义汇率 Excel 上传到 SFTP 的日期目录下。
 
     远端路径为 <SFTP_DIR>/<YYYYMMDD>/<文件名>，目录不存在时自动创建。
     远端已存在同名文件时跳过（force=True 才覆盖）；未配置 SFTP 时直接
@@ -826,11 +798,9 @@ def _upload_custom_to_sftp(
 def _run_smb_mode(args: argparse.Namespace, date_str: str) -> int:
     """SMB 上传模式（--upload-smb）：只上传，不发邮件。
 
-    1. 当天还没有抓取过汇率 Excel 时，先尝试抓取——银行（BOCHK）和
-       交易所（HKEx）都要，在 temp/ 生成本地文件；
-    2. 已配置 SMB 时把当天已抓取的汇率 Excel（自定义汇率 + 交易所汇率）
-       上传到 <SMB_REMOTE_DIR>/<YYYY>/<YYYYMMDD>/ 下，远端已存在同大小同名
-       文件时跳过，不重复上传；
+    1. 当天还没有自定义汇率 Excel 时，先抓取 BOCHK 并在 temp/ 生成本地文件；
+    2. 已配置 SMB 时把自定义汇率 Excel 上传到
+       <SMB_REMOTE_DIR>/<YYYY>/<YYYYMMDD>/ 下，远端已存在同大小同名文件时跳过；
     3. 未配置 SMB 时只在本地生成 Excel，不上传。
 
     Args:
@@ -842,25 +812,18 @@ def _run_smb_mode(args: argparse.Namespace, date_str: str) -> int:
     """
     yymmdd = date_str[2:]
     custom_path = _TEMP_DIR / f"自定义汇率{yymmdd}.xlsx"
-    exchange_path = _TEMP_DIR / f"交易所汇率{yymmdd}.xlsx"
 
-    # 1. 当天还没抓全：先抓取（银行 + 交易所都要），失败则不继续上传
-    if not custom_path.exists() or not exchange_path.exists():
+    # 1. 当天还没抓取：先抓取 BOCHK，失败则不继续上传
+    if not custom_path.exists():
         rc = _capture_rate_files(args, date_str)
         if rc != 0:
             return rc
 
-    local_files = [p for p in (custom_path, exchange_path) if p.exists()]
-    for missing in (custom_path, exchange_path):
-        if not missing.exists():
-            logger.warning(
-                "[FX] %s 未生成（如非交易日 HKEx 无数据属正常），跳过上传",
-                missing.name,
-            )
+    local_files = [custom_path] if custom_path.exists() else []
     if not local_files:
         logger.error(
             "[FX] %s 当天没有可上传的汇率 Excel（%s）",
-            date_str, f"自定义汇率{yymmdd}.xlsx / 交易所汇率{yymmdd}.xlsx",
+            date_str, custom_path.name,
         )
         print(
             f"错误: {date_str} 当天没有可上传的汇率 Excel", file=sys.stderr,
@@ -913,8 +876,7 @@ def _run_smb_mode(args: argparse.Namespace, date_str: str) -> int:
 
 
 def _capture_rate_files(args: argparse.Namespace, date_str: str) -> int:
-    """尝试抓取当日汇率——银行（BOCHK）和交易所（HKEx）都抓，
-    在 temp/ 生成自定义汇率与交易所汇率两个 Excel。
+    """尝试抓取当日 BOCHK 汇率，在 temp/ 生成自定义汇率 Excel。
 
     Args:
         args: 命令行参数命名空间（用 no_wechat / no_reuse）
@@ -923,15 +885,12 @@ def _capture_rate_files(args: argparse.Namespace, date_str: str) -> int:
     Returns:
         进程退出码：0 成功，1 失败
     """
-    logger.info(
-        "[FX] 尝试抓取当日汇率（银行 BOCHK + 交易所 HKEx），date=%s", date_str,
-    )
-    print("尝试抓取当日汇率（银行 + 交易所）...")
+    logger.info("[FX] 尝试抓取当日 BOCHK 汇率, date=%s", date_str)
+    print("尝试抓取当日汇率（BOCHK）...")
     try:
         result = process_rate_export(
             date_str=date_str,
             send_error_notify=not args.no_wechat,
-            include_hkex=True,
             reuse_daily=not args.no_reuse,
         )
     except Exception as exc:
@@ -953,13 +912,7 @@ def _capture_rate_files(args: argparse.Namespace, date_str: str) -> int:
         print("错误: 汇率抓取存在异常，详见日志", file=sys.stderr)
         return 1
 
-    generated = [
-        str(p) for p in (
-            result.get("custom_path"),
-            result.get("exchange_path"),
-        )
-        if p
-    ]
+    generated = [str(p) for p in (result.get("custom_path"),) if p]
     logger.info(
         "[FX] 汇率抓取完成，已生成: %s", ", ".join(generated) or "(无)",
     )
@@ -1056,8 +1009,8 @@ def main() -> None:
     parser.add_argument(
         "--upload-smb",
         metavar="YYYYMMDD",
-        help="只上传不发邮件：当天没抓取过则先尝试抓取（银行 BOCHK + 交易所 "
-             "HKEx）；已配置 SMB 时把汇率 Excel 上传到 "
+        help="只上传不发邮件：当天没抓取过则先抓取 BOCHK；"
+             "已配置 SMB 时把自定义汇率 Excel 上传到 "
              "<SMB_REMOTE_DIR>/<YYYY>/<YYYYMMDD>/，远端已存在同大小文件时跳过；"
              "未配置 SMB 时只在本地生成 Excel",
     )
@@ -1128,21 +1081,16 @@ def main() -> None:
 
 
 def _run_default_flow(args: argparse.Namespace, date_str: str) -> int:
-    """默认流程：抓汇率 → 生成 Excel → 上传 SMB（跳过已上传）→
-    只对本次新上传的文件发邮件。
+    """默认流程：抓 BOCHK 汇率 → 生成 Excel → 上传 SMB（跳过已上传）→
+    只对本次新上传的文件发一封邮件。
 
     规则：
-      - 当天没抓取过则先抓取：检测到 FX_RECIEVER（或未配置任何收件人）
-        时银行（BOCHK）和交易所（HKEx）都抓；只有 BOC_RECIEVER 时只抓
-        银行，上传自定义汇率一个文件；
+      - 当天没抓取过则先抓 BOCHK 牌价及汇率表 PDF，生成自定义汇率 Excel；
       - 已配置 SMB 时上传到 <SMB_REMOTE_DIR>/<YYYY>/<YYYYMMDD>/，远端
         已存在同大小同名文件时跳过；
-      - BOC_RECIEVER：自定义汇率本次新上传过才发「仅自定义汇率」邮件
-        （并发往 SFTP，保持原行为）；
-      - FX_RECIEVER：自定义/交易所汇率只要有一个本次新上传过，就把两个
-        附件放一起发一封邮件；无交易所汇率时不发，避免误导；
-      - 未配置 SMB 时无从判断是否上传过，所有本地文件按「未上传过」
-        处理（保持原邮件行为）。
+      - BOC_RECIEVER：自定义汇率本次新上传过才发邮件（附件含 xlsx、
+        截图与 PDF），并把 xlsx 发往 SFTP；
+      - 未配置 SMB 时无从判断是否上传过，本地文件按「未上传过」处理。
 
     Args:
         args: 命令行参数命名空间（用 no_wechat / no_reuse）
@@ -1153,32 +1101,22 @@ def _run_default_flow(args: argparse.Namespace, date_str: str) -> int:
     """
     started_at = dt.datetime.now()
 
-    # 0. 先清理历史日期的截图（当日截图需保留供同日复用）
+    # 0. 先清理历史日期的截图/PDF（当日文件需保留供同日复用）
     _cleanup_old_screenshots(date_str)
+    _cleanup_old_ratesheet_pdfs(date_str)
 
     # 收件人（两种拼写都支持：RECIEVER 历史拼写 / RECEIVER）
-    fx_recipients = _recipients("FX_RECIEVER", "FX_RECEIVER")
     boc_recipients = _recipients("BOC_RECIEVER", "BOC_RECEIVER")
-    fx_cc = _recipients("FX_CC")
     boc_cc = _recipients("BOC_CC")
-    if not fx_recipients and fx_cc:
-        logger.warning(
-            "[FX] 配置了 FX_CC 但没有 FX_RECIEVER/FX_RECEIVER，"
-            "完整汇率邮件不会发出，抄送 %s 不生效", ", ".join(fx_cc),
-        )
     if not boc_recipients and boc_cc:
         logger.warning(
             "[FX] 配置了 BOC_CC 但没有 BOC_RECIEVER/BOC_RECEIVER，"
-            "仅自定义汇率邮件不会发出，抄送 %s 不生效", ", ".join(boc_cc),
+            "汇率邮件不会发出，抄送 %s 不生效", ", ".join(boc_cc),
         )
-    # FX_RECIEVER 需要交易所汇率；一个收件人都没配时两个都抓（纯上传场景）
-    include_hkex = bool(fx_recipients) or not (fx_recipients or boc_recipients)
 
     logger.info(
-        "===== FX 开始, date=%s, mode=%s, reuse=%s =====",
-        date_str,
-        "完整汇率" if include_hkex else "仅自定义汇率(BOCHK)",
-        "否(强制重抓)" if args.no_reuse else "是",
+        "===== FX 开始, date=%s, reuse=%s =====",
+        date_str, "否(强制重抓)" if args.no_reuse else "是",
     )
 
     # 1. 获取汇率并生成 Excel（当日快照复用，不重复抓取/不重复改写文件）
@@ -1187,7 +1125,6 @@ def _run_default_flow(args: argparse.Namespace, date_str: str) -> int:
         result = process_rate_export(
             date_str=date_str,
             send_error_notify=not args.no_wechat,
-            include_hkex=include_hkex,
             reuse_daily=not args.no_reuse,
         )
     except Exception as exc:
@@ -1208,26 +1145,19 @@ def _run_default_flow(args: argparse.Namespace, date_str: str) -> int:
     for idx, e in enumerate(errors, start=1):
         logger.warning("[FX] 错误汇总 %d/%d: %s", idx, len(errors), e)
 
-    # BOCHK 等关键数据异常：不上传、不发汇率邮件（BOC 错误报告保持原行为）
-    fatal_errors = [e for e in errors if not e.startswith("HKEx")]
-    if fatal_errors:
-        logger.error("[FX] 本次存在 %d 条数据异常，不上传、不发邮件", len(fatal_errors))
+    # 关键数据异常：不上传、不发汇率邮件
+    if errors:
+        logger.error("[FX] 本次存在 %d 条数据异常，不上传、不发邮件", len(errors))
         if boc_recipients:
             _send_error_report(
-                boc_recipients, fatal_errors, date_str, tb_text, cc=boc_cc,
+                boc_recipients, errors, date_str, tb_text, cc=boc_cc,
             )
         print("错误: 汇率数据异常，未上传、未发邮件", file=sys.stderr)
         return 1
-    # HKEx 异常不影响自定义汇率的上传与 BOC 邮件（与旧流程一致），
-    # 但没有交易所汇率时不给 FX_RECIEVER 发邮件
-    hkex_errors = [e for e in errors if e.startswith("HKEx")]
-    for e in hkex_errors:
-        logger.warning("[FX] HKEx 异常（不影响自定义汇率）: %s", e)
 
     # 2. 上传 SMB，记录本次真正上传（而非跳过）的文件
     custom_path: Path | None = result["custom_path"]
-    exchange_path: Path | None = result.get("exchange_path")
-    local_files = [p for p in (custom_path, exchange_path) if p]
+    local_files = [p for p in (custom_path,) if p]
     newly_uploaded: set[str] = set()
 
     if not smb_enabled():
@@ -1267,41 +1197,7 @@ def _run_default_flow(args: argparse.Namespace, date_str: str) -> int:
                 )
                 print(f"已上传: {local_path} -> {remote_path}")
 
-    # 3. 发邮件：只有本轮新上传过对应文件才发
-    failed = bool(hkex_errors)
-
-    if fx_recipients:
-        has_exchange = bool(result.get("exchange_rows"))
-        new_custom = bool(custom_path) and custom_path.name in newly_uploaded
-        new_exchange = bool(exchange_path) and exchange_path.name in newly_uploaded
-        if not has_exchange:
-            # 无交易所汇率（周末/香港公众假期，HKEx 不发布当日汇率）
-            logger.info(
-                "[FX] 本次无交易所汇率(date=%s)，不发邮件给 FX_RECIEVER: %s",
-                date_str, ", ".join(fx_recipients),
-            )
-        elif not (new_custom or new_exchange):
-            logger.info(
-                "[FX] 自定义/交易所汇率本轮均已上传过，不发邮件给 FX_RECIEVER: %s",
-                ", ".join(fx_recipients),
-            )
-            print("自定义/交易所汇率本轮均已上传过，未发 FX 邮件")
-        else:
-            logger.info(
-                "[FX] 汇率数据就绪: 自定义 %d 行, 交易所 %d 行, 截图 %d 张",
-                len(result["custom_rows"]), len(result["exchange_rows"]),
-                len(result.get("screenshots") or []),
-            )
-            html_body = _build_email_html(result)
-            subject = f"汇率报告 — {result['date_val'].strftime('%Y-%m-%d')}"
-            attachments = [p for p in (custom_path, exchange_path) if p]
-            attachments += [
-                s["path"] for s in (result.get("screenshots") or [])
-            ]
-            _send_rate_mail(
-                fx_recipients, subject, html_body, attachments, cc=fx_cc,
-            )
-
+    # 3. 发邮件：只有本轮新上传过自定义汇率才发
     if boc_recipients:
         new_custom = bool(custom_path) and custom_path.name in newly_uploaded
         if not new_custom:
@@ -1311,36 +1207,35 @@ def _run_default_flow(args: argparse.Namespace, date_str: str) -> int:
             )
             print("自定义汇率本轮已上传过，未发 BOC 邮件")
         else:
-            html_body = _build_email_html(
-                result, include_exchange=False, errors=[],
+            logger.info(
+                "[FX] 汇率数据就绪: 自定义 %d 行, 截图 %d 张",
+                len(result["custom_rows"]),
+                len(result.get("screenshots") or []),
             )
-            subject = (
-                f"汇率报告 — {result['date_val'].strftime('%Y-%m-%d')}"
-                f"（仅自定义汇率）"
-            )
-            boc_attachments = [custom_path] if custom_path else []
-            boc_attachments += [
+            html_body = _build_email_html(result)
+            subject = f"汇率报告 — {result['date_val'].strftime('%Y-%m-%d')}"
+            attachments = [custom_path] if custom_path else []
+            ratesheet_pdf = result.get("ratesheet_pdf_path")
+            if ratesheet_pdf and Path(ratesheet_pdf).exists():
+                attachments.append(Path(ratesheet_pdf))
+            attachments += [
                 s["path"] for s in (result.get("screenshots") or [])
             ]
             _send_rate_mail(
-                boc_recipients, subject, html_body, boc_attachments, cc=boc_cc,
+                boc_recipients, subject, html_body, attachments, cc=boc_cc,
             )
-            # BOC（仅自定义汇率）的 Excel 同步放到 SFTP 的 YYYYMMDD 目录下
+            # 自定义汇率 Excel 同步放到 SFTP 的 YYYYMMDD 目录下
             _upload_boc_excel_to_sftp(
                 custom_path, date_str, force=args.force,
             )
-
-    if not fx_recipients and not boc_recipients:
-        logger.info("[FX] 未配置收件人（FX/BOC_RECIEVER），本次仅上传不发邮件")
+    else:
+        logger.info("[FX] 未配置收件人（BOC_RECIEVER），本次仅上传不发邮件")
 
     elapsed = (dt.datetime.now() - started_at).total_seconds()
     logger.info(
         "[FX] 本次运行耗时 %.1fs, 日志文件: %s",
         elapsed, log_file_path() or "(仅控制台)",
     )
-    if failed:
-        logger.error("===== FX 异常结束 =====")
-        return 1
     logger.info("===== FX 完成 =====")
     return 0
 

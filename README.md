@@ -1,7 +1,15 @@
 # FX 汇率邮件
 
-从中銀香港（BOCHK）与 HKEx 抓取汇率，按 TFISF Excel 公式计算自定义汇率，
-生成 xlsx 附件并通过 Microsoft Graph 发送汇率报告邮件。
+从中銀香港（BOCHK）抓取牌价及非主要货币汇率表 PDF，按 TFISF Excel 公式
+计算自定义汇率，生成 xlsx 附件并通过 Microsoft Graph 发送汇率报告邮件。
+只发给 `BOC_RECIEVER`（抄送 `BOC_CC`），不再抓取 HKEx 印花税率。
+
+自定义汇率中的 `USD/KRW` 来自 BOCHK「非主要貨幣兌美元匯率表」
+（`https://www.bochk.com/dam/rmbservice/Ratesheet_ENG.pdf`）：PDF 牌价口径为
+1 USD 兑换若干韩元（如 1314.15），Bid/Ask 同值且不加 Mark down/up；
+生效日期取 PDF 上的 `Effective Date`。该币对需在 `RATE_PAIRS` 中配置才会写入表格。
+该 PDF 原件会保存为 `temp/Ratesheet_ENG_<YYYYMMDD>.pdf`，并作为附件随汇率邮件
+一起发送；同日运行复用，不重复下载。
 
 ## 用法
 
@@ -9,7 +17,7 @@
 uv run fxmail                       # 默认流程（见「默认流程」）
 uv run fxmail --date 20260930       # 默认流程，指定日期
 uv run fxmail --upload-smb 20260930 # 只上传 SMB，不发邮件
-uv run fxmail --no-reuse            # 忽略当日缓存，强制重新抓取 BOCHK / HKEx
+uv run fxmail --no-reuse            # 忽略当日缓存，强制重新抓取 BOCHK
 uv run fxmail --log-level DEBUG     # 排障：输出调试级别日志
 uv run fxmail --sftp-tree           # 只列出 SFTP 根目录第一层后退出（不发邮件）
 uv run fxmail --sftp-tree 20261009 --sftp-depth 2
@@ -19,7 +27,7 @@ uv run baserate-update -d 20261009 --force  # 指定日期、强制生成并上�
 
 ## 单独更新利率 + 上传 SFTP（uv run baserate-update）
 
-独立命令，只处理港元最优惠利率，不抓 BOCHK 牌价/HKEx、不发邮件、不上传 SMB：
+独立命令，只处理港元最优惠利率，不抓 BOCHK 牌价、不发邮件、不上传 SMB：
 
 1. 重新抓取 BOCHK 港元最优惠利率，与历史快照中最近一次利率比较。生成/上传决策以「运行前 `temp/base_rate<yymmdd>.xlsx` 是否已存在」为准（本地当日文件即「今天已跑过」的标记）：
    - **本地当日文件不存在**：只有利率与历史相比有变化（或指定 `--force`）时才生成当日 `base_rate<yymmdd>.xlsx`、把利率合并写入当日快照并上传到 SFTP 的 `<SFTP_DIR>/<YYYYMMDD>/`；**利率未变化则不生成、不上传**，远端同名文件也不动；远端已存在同名文件时仅在 `--force` 时覆盖；
@@ -36,7 +44,7 @@ uv run baserate-update -d 20261009 --force  # 指定日期、强制生成并上�
 
 ## SFTP 上传
 
-`fxmail` 给 BOC_RECIEVER 发「仅自定义汇率」邮件时，同时把该 Excel 上传到 SFTP；
+`fxmail` 给 BOC_RECIEVER 发汇率邮件时，同时把该 Excel 上传到 SFTP；
 港元最优惠利率表 `base_rate<yymmdd>.xlsx` 由独立的 `baserate-update` 命令生成并
 上传到同一日期目录（`fxmail` 不处理利率）。两者可能出现在同一目录下：
 
@@ -84,12 +92,10 @@ uv run fxmail --sftp-tree /FX_Rates --sftp-depth 2   # 需要更深层时显式�
 
 `uv run fxmail` 不带参数时执行（`--upload-smb YYYYMMDD` 是它的「只上传、不发邮件」版本）：
 
-1. **当天还没抓取过**（`temp/` 里没有当天 Excel）：先尝试抓取——检测到 `FX_RECIEVER`（或未配置任何收件人）时**银行（BOCHK）和交易所（HKEx）都抓**；只有 `BOC_RECIEVER` 时只抓银行。本流程只处理外汇汇率，**不抓港元最优惠利率、不生成 `base_rate`**（由 `baserate-update` 命令单独处理）；
+1. **当天还没抓取过**（`temp/` 里没有当天 Excel）：抓取 **BOCHK 牌价及非主要货币汇率表 PDF**，生成自定义汇率 Excel。本流程**不抓港元最优惠利率、不生成 `base_rate`**（由 `baserate-update` 命令单独处理）；
 2. **已配置 SMB**：把当天已抓取的汇率 Excel 上传到 `<SMB_REMOTE_DIR>/<YYYY>/<YYYYMMDD>/`，**远端已存在同大小同名文件时跳过，不重复上传**；大小不一致才重新上传；
-3. **按「没有上传过的才发邮件」发邮件**：
-   - 检测到 `BOC_RECIEVER`：自定义汇率**上传后就发**「仅自定义汇率」邮件（并发往 SFTP）；**已经上传过（本轮跳过）就不发**；
-   - 检测到 `FX_RECIEVER`：两个文件都上传（跳过已上传）后，**两个附件放一起发一封邮件**；无交易所汇率时不发，避免误导；
-4. **未配置 SMB**：只在本地生成 Excel，不上传；此时所有本地文件按「未上传过」处理，照常发邮件。
+3. **按「没有上传过的才发邮件」发邮件**：自定义汇率**上传后就发一封邮件给 `BOC_RECIEVER`**（抄送 `BOC_CC`），附件为自定义汇率 xlsx、BOCHK 截图与汇率表 PDF，并把 xlsx 发往 SFTP；**已经上传过（本轮跳过）就不发**；
+4. **未配置 SMB**：只在本地生成 Excel，不上传；此时本地文件按「未上传过」处理，照常发邮件。
 
 任一文件上传失败都会记日志、发企业微信通知并以退出码 1 结束，不做静默兜底；BOCHK 等关键数据异常时不上传、不发汇率邮件（给 `BOC_RECIEVER` 发错误报告），退出码 1。
 
@@ -103,7 +109,7 @@ uv run fxmail --sftp-tree /FX_Rates --sftp-depth 2   # 需要更深层时显式�
 
 远端布局为 `<SMB_REMOTE_DIR>/<YYYY>/<YYYYMMDD>/<文件名>`，例如 `FX_Rates/2026/20261009/自定义汇率261009.xlsx`（目录不存在会自动创建）。
 
-同日复用：自定义汇率、交易所汇率与截图都进当日快照（`temp/custom_snapshot_yyyymmdd.json`），同日第二次及以后的运行不重复抓取、不重复改写 Excel（文件字节稳定，「已上传」判断才可靠）。港元最优惠利率由 `baserate-update` 记录到同一快照的 `prime_rate_data` 字段，`fxmail` 写快照时会保留该字段、不会抹掉利率记录。
+同日复用：自定义汇率与截图都进当日快照（`temp/custom_snapshot_yyyymmdd.json`），同日第二次及以后的运行不重复抓取、不重复改写 Excel（文件字节稳定，「已上传」判断才可靠）。港元最优惠利率由 `baserate-update` 记录到同一快照的 `prime_rate_data` 字段，`fxmail` 写快照时会保留该字段、不会抹掉利率记录。
 
 ## 日志
 
