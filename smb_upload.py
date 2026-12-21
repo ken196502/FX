@@ -27,7 +27,8 @@ smb_upload.py - 通过 SMB 上传汇率 Excel
 「不重复上传」：上传前先检查远端是否已存在同名文件——
   - 远端不存在：上传；
   - 远端已存在且字节数与本地一致：跳过，不重复上传；
-  - 远端已存在但字节数不一致：重新上传（上一次可能上传不完整）。
+  - 远端已存在但字节数不一致：重新上传（上一次可能上传不完整）；
+  - force=True：无论远端是否存在同名文件都覆盖上传。
 """
 
 from __future__ import annotations
@@ -418,17 +419,19 @@ def upload_rate_file(
     file_path: Path,
     date_str: str,
     remote_base: str | None = None,
+    force: bool = False,
 ) -> str | None:
     """把汇率 Excel 上传到 SMB 的 <根目录>/<YYYY>/<YYYYMMDD>/ 下（不重复上传）。
 
     远端已存在同名文件且字节数与本地一致时跳过，不重复上传；
-    字节数不一致时重新上传。
+    字节数不一致时重新上传。force=True 时无论远端是否存在同名文件都覆盖。
 
     Args:
         file_path: 本地 Excel 文件路径，远端沿用其文件名
         date_str: 目标日期 YYYYMMDD，用作 SMB 上的子目录名（按年再分一层）
         remote_base: SMB 根目录，None 时取环境变量 SMB_REMOTE_DIR（默认空，
             表示共享根目录）
+        force: True 时覆盖远端同名文件；默认已存在且大小一致则跳过
 
     Returns:
         实际写入的远端完整路径；远端已有同内容文件而跳过时返回 None
@@ -452,15 +455,18 @@ def upload_rate_file(
     with _open_tree() as tree:
         remote_size = _open_file_stat(tree, remote_path, directory=False)
         if remote_size is not None:
-            if remote_size == local_size:
+            if force:
+                logger.info("[SMB] force 覆盖远端同名文件: %s", remote_path)
+            elif remote_size == local_size:
                 logger.info(
                     "[SMB] 远端已存在同大小文件，跳过上传: %s (%d 字节)",
                     remote_path, remote_size,
                 )
                 return None
-            logger.warning(
-                "[SMB] 远端已存在但大小不一致(远端 %d != 本地 %d)，重新上传: %s",
-                remote_size, local_size, remote_path,
-            )
+            else:
+                logger.warning(
+                    "[SMB] 远端已存在但大小不一致(远端 %d != 本地 %d)，重新上传: %s",
+                    remote_size, local_size, remote_path,
+                )
         _write_file(tree, local_path, remote_path)
     return remote_path

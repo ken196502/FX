@@ -9,7 +9,9 @@ main.py - FX 汇率邮件发送入口
     uv run fxmail --log-level DEBUG --log-dir ./logs  # 排障：输出调试日志
     uv run fxmail --sftp-tree          # 只列出 SFTP 根目录第一层后退出（不发邮件）
     uv run fxmail --sftp-tree 20261009 --sftp-depth 2
+    uv run fxmail --upload-smb 20261009 --force   # 强制覆盖 SMB 同名文件
     uv run fxmail --upload-sftp 20261009 --force  # 强制覆盖 SFTP 同名文件
+    uv run fxmail --force              # 默认流程强制覆盖 SMB，并照常发邮件+传 SFTP
     uv run baserate-update            # 单独更新利率+上传 SFTP+每次发完成播报
     uv run baserate-update -d 20261009 --force  # 指定日期、强制生成并上传
 
@@ -44,8 +46,9 @@ SMB 上传（默认流程，可选）：
     SMB_SERVER / SMB_SHARE / SMB_REMOTE_DIR / SMB_USERNAME / SMB_PASSWORD
     默认流程会把当天已抓取的汇率 Excel 上传到
     <SMB_REMOTE_DIR>/<YYYY>/<YYYYMMDD>/ 下，远端已存在同大小同名文件时跳过，
-    不重复上传；当天还没抓取过时会先尝试抓取。未配置 SMB 时只在本地生成
-    Excel，不上传（此时所有本地文件按「未上传过」处理，照常发邮件）。
+    不重复上传（--force 时强制覆盖）；当天还没抓取过时会先尝试抓取。
+    未配置 SMB 时只在本地生成 Excel，不上传（此时所有本地文件按「未上传过」
+    处理，照常发邮件）。
     邮件闸门：只有本轮真正上传过自定义汇率 Excel 才触发邮件——
     已经上传过（本轮跳过）就不发。
 
@@ -54,7 +57,8 @@ SMB 上传（默认流程，可选）：
        汇率表 PDF，生成自定义汇率 xlsx。本流程不抓港元最优惠利率、
        不生成 base_rate（由 baserate-update 命令单独处理）；
     2. 已配置 SMB 时把当天已抓取的 Excel 上传到
-       <SMB_REMOTE_DIR>/<YYYY>/<YYYYMMDD>/，远端已存在同大小同名文件时跳过；
+       <SMB_REMOTE_DIR>/<YYYY>/<YYYYMMDD>/，远端已存在同大小同名文件时跳过
+       （--force 时强制覆盖）；
     3. 自定义汇率本轮新上传过（未配 SMB 则视为新上传）才发一封邮件给
        BOC_RECIEVER，附件为 xlsx + BOCHK 截图 + 汇率表 PDF，并把 xlsx
        上传到 SFTP；已经上传过则不发；
@@ -319,7 +323,7 @@ def _build_email_html(result: dict) -> str:
         "计算公式：<b>L (Buy) = F × Mark down</b>，"
         "<b>N (Sell) = H × Mark up</b>；"
         "F = BOCHK 客户卖出价(Bid)，H = BOCHK 客户买入价(Ask)。"
-        "「获取时间」为该来源页截图的抓取时间，与附件中的页面截图一致。"
+        "「获取时间」为来源页截图的抓取时间；PDF 来源取原件的实际抓取时间。"
         "（数据来源见文末「数据来源」）</p>"
     )
     _th = "border: 1px solid #ddd; padding: 8px; text-align: center;"
@@ -356,11 +360,17 @@ def _build_email_html(result: dict) -> str:
         )
         f_val = raw.get("bid", 0.0) if raw else 0.0
         h_val = raw.get("ask", 0.0) if raw else 0.0
-        # 获取时间优先取来源页截图的抓取时间；PDF 无截图，展示其生效日期
-        got_at = shot_times.get(src_key, "") or (
-            (result.get("bochk_update_times") or {}).get(src_key, "")
-            if src_key == "RATESHEET" else ""
-        ) or "—"
+        # 获取时间优先取来源页截图的抓取时间；PDF 无截图，
+        # 取 PDF 原件的实际下载/写入时间（同日复用时也保持不变）
+        got_at = shot_times.get(src_key, "")
+        if not got_at and src_key == "RATESHEET":
+            pdf_path = result.get("ratesheet_pdf_path")
+            if pdf_path and Path(pdf_path).exists():
+                got_at = dt.datetime.fromtimestamp(
+                    Path(pdf_path).stat().st_mtime
+                ).strftime("%Y-%m-%d %H:%M")
+        if not got_at:
+            got_at = "—"
         md, mu = MARKDOWN_FACTORS.get(pair_key, DEFAULT_MARKDOWN_FACTOR)
         # 因子为 1 时 Buy/Sell 就是 BOCHK 原始牌价，展示计算过程没有意义
         if md == 1.0 and mu == 1.0:
@@ -800,11 +810,12 @@ def _run_smb_mode(args: argparse.Namespace, date_str: str) -> int:
 
     1. 当天还没有自定义汇率 Excel 时，先抓取 BOCHK 并在 temp/ 生成本地文件；
     2. 已配置 SMB 时把自定义汇率 Excel 上传到
-       <SMB_REMOTE_DIR>/<YYYY>/<YYYYMMDD>/ 下，远端已存在同大小同名文件时跳过；
+       <SMB_REMOTE_DIR>/<YYYY>/<YYYYMMDD>/ 下，远端已存在同大小同名文件时跳过
+       （--force 时强制覆盖）；
     3. 未配置 SMB 时只在本地生成 Excel，不上传。
 
     Args:
-        args: 命令行参数命名空间（用 no_wechat / no_reuse）
+        args: 命令行参数命名空间（用 no_wechat / no_reuse / force）
         date_str: 目标日期 YYYYMMDD
 
     Returns:
@@ -847,7 +858,9 @@ def _run_smb_mode(args: argparse.Namespace, date_str: str) -> int:
     failed = False
     for local_path in local_files:
         try:
-            remote_path = upload_rate_file_to_smb(local_path, date_str)
+            remote_path = upload_rate_file_to_smb(
+                local_path, date_str, force=args.force,
+            )
         except Exception as exc:
             logger.error("[FX] 上传 %s 到 SMB 失败: %s", local_path.name, exc)
             print(f"错误: 上传 {local_path.name} 到 SMB 失败: {exc}", file=sys.stderr)
@@ -1024,7 +1037,7 @@ def main() -> None:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="SFTP 上传时覆盖所有远端已存在的同名文件（默认已存在则跳过）",
+        help="覆盖 SMB / SFTP 上已存在的同名文件（默认已存在则跳过）",
     )
     args = parser.parse_args()
 
@@ -1171,7 +1184,9 @@ def _run_default_flow(args: argparse.Namespace, date_str: str) -> int:
     else:
         for local_path in local_files:
             try:
-                remote_path = upload_rate_file_to_smb(local_path, date_str)
+                remote_path = upload_rate_file_to_smb(
+                    local_path, date_str, force=args.force,
+                )
             except Exception as exc:
                 logger.error("[FX] 上传 %s 到 SMB 失败: %s", local_path.name, exc)
                 print(

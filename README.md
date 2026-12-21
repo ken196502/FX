@@ -56,16 +56,19 @@ uv run baserate-update -d 20261009 --force  # 指定日期、强制生成并上�
 例如 `FX_Rates/20261009/自定义汇率261009.xlsx`（目录不存在会自动创建）。
 `base_rate` 表的字段、取值规则与历史利率来源见上文「单独更新利率 + 上传 SFTP」。
 
-**远端已存在同名文件时默认跳过，不覆盖**。`--force` 覆盖 fxmail 上传的自定义汇率：
+**远端已存在同名文件时默认跳过，不覆盖**。`--force` 覆盖 SMB / SFTP 上的自定义汇率：
 
 ```bash
 uv run fxmail --upload-sftp 20261009                    # 已存在则跳过
 uv run fxmail --upload-sftp 20261009 --force            # 覆盖自定义汇率
+uv run fxmail --upload-smb 20261009 --force             # 强制覆盖 SMB 同名文件
+uv run fxmail --force                                   # 默认流程强制覆盖 SMB，照常发邮件+传 SFTP
 uv run baserate-update -d 20261009 --force              # 强制覆盖 base_rate
 ```
 
-`--force` 对默认流程、`--upload-smb`、`--upload-sftp` 中的 SFTP 上传都生效；
-SMB 上传仍按同大小跳过，不受该开关影响。
+`--force` 对默认流程、`--upload-smb` 中的 SMB 上传，以及默认流程、`--upload-sftp`
+中的 SFTP 上传都生效；不加时 SMB 仍按同大小跳过。注意默认流程下强制覆盖 SMB
+会被视为本轮新上传，因此会照常发邮件并同步上传 SFTP。
 
 | 环境变量 | 说明 |
 | --- | --- |
@@ -93,7 +96,7 @@ uv run fxmail --sftp-tree /FX_Rates --sftp-depth 2   # 需要更深层时显式�
 `uv run fxmail` 不带参数时执行（`--upload-smb YYYYMMDD` 是它的「只上传、不发邮件」版本）：
 
 1. **当天还没抓取过**（`temp/` 里没有当天 Excel）：抓取 **BOCHK 牌价及非主要货币汇率表 PDF**，生成自定义汇率 Excel。本流程**不抓港元最优惠利率、不生成 `base_rate`**（由 `baserate-update` 命令单独处理）；
-2. **已配置 SMB**：把当天已抓取的汇率 Excel 上传到 `<SMB_REMOTE_DIR>/<YYYY>/<YYYYMMDD>/`，**远端已存在同大小同名文件时跳过，不重复上传**；大小不一致才重新上传；
+2. **已配置 SMB**：把当天已抓取的汇率 Excel 上传到 `<SMB_REMOTE_DIR>/<YYYY>/<YYYYMMDD>/`，**远端已存在同大小同名文件时跳过，不重复上传**（`--force` 时强制覆盖）；大小不一致才重新上传；
 3. **按「没有上传过的才发邮件」发邮件**：自定义汇率**上传后就发一封邮件给 `BOC_RECIEVER`**（抄送 `BOC_CC`），附件为自定义汇率 xlsx、BOCHK 截图与汇率表 PDF，并把 xlsx 发往 SFTP；**已经上传过（本轮跳过）就不发**；
 4. **未配置 SMB**：只在本地生成 Excel，不上传；此时本地文件按「未上传过」处理，照常发邮件。
 
