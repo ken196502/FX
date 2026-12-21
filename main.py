@@ -317,6 +317,8 @@ def _build_email_html(result: dict) -> str:
         parts.append("</ul></div>")
 
     # 自定义汇率计算结果（表头含计算公式，并附 Mark down / Mark up 因子列）
+    # 表头里的 F/H/L/N 是原始 TFISF Excel 的列标：F=Bid、H=Ask，
+    # L=F×Mark down(Buy)、N=H×Mark up(Sell)，沿用以便与对方表格口径对齐。
     parts.append("<h3 style='color: #2c3e50;'>自定义汇率计算结果</h3>")
     parts.append(
         "<p style='color: #666; font-size: 13px;'>"

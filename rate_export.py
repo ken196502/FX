@@ -193,6 +193,7 @@ MARKDOWN_FACTORS: dict[str, tuple[float, float]] = {
     "CNY/HKD": (0.98, 1.02),
     "USD/HKD": (0.998, 1.002),
     "USD/CNY": (0.98, 1.02),
+    "KRW/HKD": (0.95, 1.05),
     "USD/KRW": (0.95, 1.05),
 }
 # 默认因子（未配置的币对）：1.0 表示不加价差，
