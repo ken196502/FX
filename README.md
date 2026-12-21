@@ -56,7 +56,7 @@ uv run baserate-update -d 20261009 --force  # 指定日期、强制生成并上�
 例如 `FX_Rates/20261009/自定义汇率261009.xlsx`（目录不存在会自动创建）。
 `base_rate` 表的字段、取值规则与历史利率来源见上文「单独更新利率 + 上传 SFTP」。
 
-**远端已存在同名文件时默认跳过，不覆盖**。`--force` 覆盖 SMB / SFTP 上的自定义汇率：
+**远端已存在同名文件时默认跳过，不覆盖**。`--force` 会强制重抓 BOCHK（获取时间刷新），并覆盖 SMB / SFTP 上的自定义汇率：
 
 ```bash
 uv run fxmail --upload-sftp 20261009                    # 已存在则跳过

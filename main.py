@@ -11,7 +11,7 @@ main.py - FX 汇率邮件发送入口
     uv run fxmail --sftp-tree 20261009 --sftp-depth 2
     uv run fxmail --upload-smb 20261009 --force   # 强制覆盖 SMB 同名文件
     uv run fxmail --upload-sftp 20261009 --force  # 强制覆盖 SFTP 同名文件
-    uv run fxmail --force              # 默认流程强制覆盖 SMB，并照常发邮件+传 SFTP
+    uv run fxmail --force              # 强制重抓 BOCHK + 覆盖 SMB/SFTP，照常发邮件
     uv run baserate-update            # 单独更新利率+上传 SFTP+每次发完成播报
     uv run baserate-update -d 20261009 --force  # 指定日期、强制生成并上传
 
@@ -71,7 +71,7 @@ SMB 上传（默认流程，可选）：
     自定义汇率与截图，不再抓取 BOCHK，也不会重复改写 Excel 文件
     （保证同日多次运行时文件字节稳定，「已上传」判断可靠）；
     只有当日尚无缓存时才真正抓取并截图。
-    需要强制重新抓取时用 --no-reuse。
+    需要强制重新抓取时用 --no-reuse 或 --force（后者同时覆盖远端同名文件）。
     当日截图会被保留到下一日运行的清理阶段，以便同日多次运行复用。
 
 异常策略：
@@ -368,7 +368,7 @@ def _build_email_html(result: dict) -> str:
             if pdf_path and Path(pdf_path).exists():
                 got_at = dt.datetime.fromtimestamp(
                     Path(pdf_path).stat().st_mtime
-                ).strftime("%Y-%m-%d %H:%M")
+                ).strftime("%H:%M")
         if not got_at:
             got_at = "—"
         md, mu = MARKDOWN_FACTORS.get(pair_key, DEFAULT_MARKDOWN_FACTOR)
@@ -824,8 +824,8 @@ def _run_smb_mode(args: argparse.Namespace, date_str: str) -> int:
     yymmdd = date_str[2:]
     custom_path = _TEMP_DIR / f"自定义汇率{yymmdd}.xlsx"
 
-    # 1. 当天还没抓取：先抓取 BOCHK，失败则不继续上传
-    if not custom_path.exists():
+    # 1. 当天还没抓取、或指定 --force：抓取 BOCHK，失败则不继续上传
+    if not custom_path.exists() or args.force:
         rc = _capture_rate_files(args, date_str)
         if rc != 0:
             return rc
@@ -892,7 +892,7 @@ def _capture_rate_files(args: argparse.Namespace, date_str: str) -> int:
     """尝试抓取当日 BOCHK 汇率，在 temp/ 生成自定义汇率 Excel。
 
     Args:
-        args: 命令行参数命名空间（用 no_wechat / no_reuse）
+        args: 命令行参数命名空间（用 no_wechat / no_reuse / force）
         date_str: 目标日期 YYYYMMDD
 
     Returns:
@@ -904,7 +904,7 @@ def _capture_rate_files(args: argparse.Namespace, date_str: str) -> int:
         result = process_rate_export(
             date_str=date_str,
             send_error_notify=not args.no_wechat,
-            reuse_daily=not args.no_reuse,
+            reuse_daily=not (args.no_reuse or getattr(args, "force", False)),
         )
     except Exception as exc:
         logger.error("[FX] 汇率抓取失败: %s\n%s", exc, traceback.format_exc())
@@ -1037,7 +1037,8 @@ def main() -> None:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="覆盖 SMB / SFTP 上已存在的同名文件（默认已存在则跳过）",
+        help="强制重新抓取 BOCHK（等同 --no-reuse，获取时间刷新），"
+             "并覆盖 SMB / SFTP 上已存在的同名文件（默认已存在则跳过）",
     )
     args = parser.parse_args()
 
@@ -1106,7 +1107,7 @@ def _run_default_flow(args: argparse.Namespace, date_str: str) -> int:
       - 未配置 SMB 时无从判断是否上传过，本地文件按「未上传过」处理。
 
     Args:
-        args: 命令行参数命名空间（用 no_wechat / no_reuse）
+        args: 命令行参数命名空间（用 no_wechat / no_reuse / force）
         date_str: 目标日期 YYYYMMDD
 
     Returns:
@@ -1129,7 +1130,8 @@ def _run_default_flow(args: argparse.Namespace, date_str: str) -> int:
 
     logger.info(
         "===== FX 开始, date=%s, reuse=%s =====",
-        date_str, "否(强制重抓)" if args.no_reuse else "是",
+        date_str,
+        "否(强制重抓)" if (args.no_reuse or getattr(args, "force", False)) else "是",
     )
 
     # 1. 获取汇率并生成 Excel（当日快照复用，不重复抓取/不重复改写文件）
@@ -1138,7 +1140,7 @@ def _run_default_flow(args: argparse.Namespace, date_str: str) -> int:
         result = process_rate_export(
             date_str=date_str,
             send_error_notify=not args.no_wechat,
-            reuse_daily=not args.no_reuse,
+            reuse_daily=not (args.no_reuse or getattr(args, "force", False)),
         )
     except Exception as exc:
         tb_text = traceback.format_exc()
