@@ -188,10 +188,12 @@ RATESHEET_PAIR_MAP: dict[str, str] = {
 # key = "FROM/TO", value = (markdown_factor, markup_factor)
 #   L (Bid Mark down) = F * markdown_factor  → 模板 Buy
 #   N (Ask Mark up)    = H * markup_factor    → 模板 Sell
+
 MARKDOWN_FACTORS: dict[str, tuple[float, float]] = {
     "CNY/HKD": (0.98, 1.02),
     "USD/HKD": (0.998, 1.002),
     "USD/CNY": (0.98, 1.02),
+    "USD/KRW": (0.95, 1.05),
 }
 # 默认因子（未配置的币对）：1.0 表示不加价差，
 # Buy/Sell 直接等于 BOCHK 原始牌价
@@ -631,7 +633,8 @@ def _compute_custom_rows(
       USD/HKD 不会从美元牌价重复添加（港币牌价已有）
       - 电汇牌价没有的币种（如 KRW/HKD）: 来自 BOCHK 港币现钞牌价，
         仅在 RATE_PAIRS 显式配置了该币对时补充
-      - USD/KRW 等: 来自 BOCHK 非主要货币汇率表 PDF，Bid/Ask 同值
+      - USD/KRW 等: 来自 BOCHK 非主要货币汇率表 PDF，Bid/Ask 同值，
+        再按韩币 buffer 因子放大（USD/KRW ×1.05）
 
     Args:
         bochk_hkd: {币种代码: {"bid": F, "ask": H}} 港币电汇牌价字典
@@ -694,7 +697,7 @@ def _compute_custom_rows(
             logger.info("[RE] %s 由 BOCHK 现钞牌价补充", pair_key)
 
     # 4. 非主要货币兑美元（如 USD/KRW）：来自 BOCHK 汇率表 PDF，
-    #    单一 Sell 价，不加加减点
+    #    Bid/Ask 同值；按 MARKDOWN_FACTORS 加韩币 buffer（见上方配置）
     if bochk_ratesheet:
         for ccy_code, val in bochk_ratesheet.items():
             pair_key = RATESHEET_PAIR_MAP.get(ccy_code)
@@ -704,12 +707,13 @@ def _compute_custom_rows(
             if not _is_pair_allowed(from_ccy, to_ccy):
                 continue
             seen.add(pair_key)
+            buy, sell = _apply_markdown(pair_key, val["bid"], val["ask"])
             rows.append({
                 "from_ccy": from_ccy,
                 "to_ccy": to_ccy,
                 "unit": 1,
-                "buy": val["bid"],
-                "sell": val["ask"],
+                "buy": buy,
+                "sell": sell,
             })
             logger.info("[RE] %s 由 BOCHK 非主要货币汇率表(PDF) 补充", pair_key)
 

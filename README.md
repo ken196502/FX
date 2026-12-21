@@ -6,10 +6,15 @@
 
 自定义汇率中的 `USD/KRW` 来自 BOCHK「非主要貨幣兌美元匯率表」
 （`https://www.bochk.com/dam/rmbservice/Ratesheet_ENG.pdf`）：PDF 牌价口径为
-1 USD 兑换若干韩元（如 1314.15），Bid/Ask 同值且不加 Mark down/up；
-生效日期取 PDF 上的 `Effective Date`。该币对需在 `RATE_PAIRS` 中配置才会写入表格。
+1 USD 兑换若干韩元（如 1314.15），Bid/Ask 同值；生效日期取 PDF 上的
+`Effective Date`。该币对需在 `RATE_PAIRS` 中配置才会写入表格。
 该 PDF 原件会保存为 `temp/Ratesheet_ENG_<YYYYMMDD>.pdf`，并作为附件随汇率邮件
 一起发送；同日运行复用，不重复下载。
+
+韩币汇率统一加 5% buffer（`KRW_BUFFER = 0.05`，方向为韩币贬值）：
+`KRW/HKD` 的 Buy/Sell 乘以 0.95，`USD/KRW` 的 Buy/Sell 乘以 1.05。
+buffer 已并入 `MARKDOWN_FACTORS`，邮件「计算过程」列会直接显示生效因子。
+已有当日快照时不会重算，需 `--no-reuse` 或 `--force` 才会按新因子重新生成。
 
 ## 用法
 
