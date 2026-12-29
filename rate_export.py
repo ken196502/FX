@@ -35,10 +35,12 @@ import datetime as dt
 import json
 import os
 import re
+from copy import copy
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
 from log_setup import get_logger
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.utils import get_column_letter
 
 from sc_infra import send_error
@@ -101,6 +103,14 @@ def _is_pair_allowed(from_ccy: str, to_ccy: str) -> bool:
 # ---------------------------------------------------------------------------
 
 SHEET_NAME = "各国CNY、HKD汇率"
+
+# FIS 标准汇率导入表（无 markup / markdown，正向用 BOCHK 客户卖出价 Bid/F，
+# 反向用 1 / 客户买入价 Ask/H，如 HKD/USD = 1 / (USD/HKD 客户买入价)）
+FIS_TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "FIS_Standard_FX.xlsx"
+FIS_SHEET_NAME = "FIS_Standard_FX"
+FIS_HEADERS: list[str] = ["From Ccy", "To Ccy", "Rate"]
+FIS_REVERSE_RATE_DIGITS = 5
+FIS_REVERSE_RATE_QUANT = Decimal(1).scaleb(-FIS_REVERSE_RATE_DIGITS)
 
 TEMPLATE_HEADERS: list[str] = [
     "源币种Currency",
@@ -614,6 +624,70 @@ def _apply_markdown(
     return bid * md_factor, ask * mu_factor
 
 
+def _collect_raw_pair_rates(
+    bochk_hkd: dict[str, dict[str, float]],
+    bochk_usd: dict[str, dict[str, float]],
+    bochk_fx: dict[str, dict[str, float]] | None = None,
+    bochk_ratesheet: dict[str, dict[str, float]] | None = None,
+) -> list[tuple[str, float, float]]:
+    """按来源优先级汇总 BOCHK 原始 (FROM/TO, bid, ask)，不施加任何加价/减价。
+
+    数据来源:
+      - 各币种/HKD: 来自 BOCHK 港币电汇牌价
+      - USD/CNY 等: 来自 BOCHK 美元电汇牌价
+      USD/HKD 不会从美元牌价重复添加（港币牌价已有）
+      - 电汇牌价没有的币种（如 KRW/HKD）: 来自 BOCHK 港币现钞牌价，
+        仅在 RATE_PAIRS 显式配置了该币对时补充
+      - USD/KRW 等: 来自 BOCHK 非主要货币汇率表 PDF，Bid/Ask 同值
+
+    Returns:
+        (pair_key, bid, ask) 元组列表，含 from_ccy / to_ccy 的 "FROM/TO" 键
+    """
+    pairs: list[tuple[str, float, float]] = []
+    seen: set[str] = set()
+
+    # 1. 各币种兑 HKD 的直接汇率（港币牌价）
+    for ccy_code, val in bochk_hkd.items():
+        pair_key = f"{ccy_code}/HKD"
+        seen.add(pair_key)
+        pairs.append((pair_key, val["bid"], val["ask"]))
+
+    # 2. 美元牌价中的交叉汇率对（如 USD/CNY）
+    #    跳过 USD/HKD 等已在港币牌价中存在的对
+    for pair_key, val in bochk_usd.items():
+        if pair_key in seen:
+            continue
+        seen.add(pair_key)
+        pairs.append((pair_key, val["bid"], val["ask"]))
+
+    # 3. 现钞牌价补充：电汇牌价没有的币种（如 KRW）
+    #    仅在 RATE_PAIRS 显式配置了该币对时补充，避免未配置白名单时
+    #    把现钞页的多余币种（IDR/INR/MOP/PHP/RUB/TWD 等）也导出。
+    if bochk_fx and RATE_PAIRS:
+        for ccy_code, val in bochk_fx.items():
+            pair_key = f"{ccy_code}/HKD"
+            if pair_key in seen or not _is_pair_allowed(ccy_code, "HKD"):
+                continue
+            seen.add(pair_key)
+            pairs.append((pair_key, val["bid"], val["ask"]))
+            logger.info("[RE] %s 由 BOCHK 现钞牌价补充", pair_key)
+
+    # 4. 非主要货币兑美元（如 USD/KRW）：来自 BOCHK 汇率表 PDF，Bid/Ask 同值
+    if bochk_ratesheet:
+        for ccy_code, val in bochk_ratesheet.items():
+            pair_key = RATESHEET_PAIR_MAP.get(ccy_code)
+            if not pair_key or pair_key in seen:
+                continue
+            from_ccy, to_ccy = pair_key.split("/", 1)
+            if not _is_pair_allowed(from_ccy, to_ccy):
+                continue
+            seen.add(pair_key)
+            pairs.append((pair_key, val["bid"], val["ask"]))
+            logger.info("[RE] %s 由 BOCHK 非主要货币汇率表(PDF) 补充", pair_key)
+
+    return pairs
+
+
 def _compute_custom_rows(
     bochk_hkd: dict[str, dict[str, float]],
     bochk_usd: dict[str, dict[str, float]],
@@ -628,15 +702,6 @@ def _compute_custom_rows(
       L = Bid (Mark down) = F * markdown_factor  → 模板 Buy
       N = Ask (Mark up)    = H * markup_factor    → 模板 Sell
 
-    数据来源:
-      - 各币种/HKD: 来自 BOCHK 港币电汇牌价
-      - USD/CNY 等: 来自 BOCHK 美元电汇牌价
-      USD/HKD 不会从美元牌价重复添加（港币牌价已有）
-      - 电汇牌价没有的币种（如 KRW/HKD）: 来自 BOCHK 港币现钞牌价，
-        仅在 RATE_PAIRS 显式配置了该币对时补充
-      - USD/KRW 等: 来自 BOCHK 非主要货币汇率表 PDF，Bid/Ask 同值，
-        再按韩币 buffer 因子放大（USD/KRW ×1.05）
-
     Args:
         bochk_hkd: {币种代码: {"bid": F, "ask": H}} 港币电汇牌价字典
         bochk_usd: {"FROM/TO": {"bid": F, "ask": H}} 美元电汇牌价字典
@@ -647,29 +712,11 @@ def _compute_custom_rows(
         模板行字典列表，含 from_ccy / to_ccy / unit / buy / sell
     """
     rows: list[dict] = []
-    seen: set[str] = set()
-
-    # 1. 各币种兑 HKD 的直接汇率（港币牌价）
-    for ccy_code, val in bochk_hkd.items():
-        pair_key = f"{ccy_code}/HKD"
-        seen.add(pair_key)
-        buy, sell = _apply_markdown(pair_key, val["bid"], val["ask"])
-        rows.append({
-            "from_ccy": ccy_code,
-            "to_ccy": "HKD",
-            "unit": 1,
-            "buy": buy,
-            "sell": sell,
-        })
-
-    # 2. 美元牌价中的交叉汇率对（如 USD/CNY）
-    #    跳过 USD/HKD 等已在港币牌价中存在的对
-    for pair_key, val in bochk_usd.items():
-        if pair_key in seen:
-            continue
-        seen.add(pair_key)
+    for pair_key, bid, ask in _collect_raw_pair_rates(
+        bochk_hkd, bochk_usd, bochk_fx, bochk_ratesheet,
+    ):
         from_ccy, to_ccy = pair_key.split("/", 1)
-        buy, sell = _apply_markdown(pair_key, val["bid"], val["ask"])
+        buy, sell = _apply_markdown(pair_key, bid, ask)
         rows.append({
             "from_ccy": from_ccy,
             "to_ccy": to_ccy,
@@ -677,47 +724,6 @@ def _compute_custom_rows(
             "buy": buy,
             "sell": sell,
         })
-
-    # 3. 现钞牌价补充：电汇牌价没有的币种（如 KRW）
-    #    仅在 RATE_PAIRS 显式配置了该币对时补充，避免未配置白名单时
-    #    把现钞页的多余币种（IDR/INR/MOP/PHP/RUB/TWD 等）也导出。
-    if bochk_fx and RATE_PAIRS:
-        for ccy_code, val in bochk_fx.items():
-            pair_key = f"{ccy_code}/HKD"
-            if pair_key in seen or not _is_pair_allowed(ccy_code, "HKD"):
-                continue
-            seen.add(pair_key)
-            buy, sell = _apply_markdown(pair_key, val["bid"], val["ask"])
-            rows.append({
-                "from_ccy": ccy_code,
-                "to_ccy": "HKD",
-                "unit": 1,
-                "buy": buy,
-                "sell": sell,
-            })
-            logger.info("[RE] %s 由 BOCHK 现钞牌价补充", pair_key)
-
-    # 4. 非主要货币兑美元（如 USD/KRW）：来自 BOCHK 汇率表 PDF，
-    #    Bid/Ask 同值；按 MARKDOWN_FACTORS 加韩币 buffer（见上方配置）
-    if bochk_ratesheet:
-        for ccy_code, val in bochk_ratesheet.items():
-            pair_key = RATESHEET_PAIR_MAP.get(ccy_code)
-            if not pair_key or pair_key in seen:
-                continue
-            from_ccy, to_ccy = pair_key.split("/", 1)
-            if not _is_pair_allowed(from_ccy, to_ccy):
-                continue
-            seen.add(pair_key)
-            buy, sell = _apply_markdown(pair_key, val["bid"], val["ask"])
-            rows.append({
-                "from_ccy": from_ccy,
-                "to_ccy": to_ccy,
-                "unit": 1,
-                "buy": buy,
-                "sell": sell,
-            })
-            logger.info("[RE] %s 由 BOCHK 非主要货币汇率表(PDF) 补充", pair_key)
-
     return rows
 
 
@@ -843,6 +849,107 @@ def _write_xlsx(
             if val:
                 max_len = max(max_len, len(str(val)))
         ws.column_dimensions[get_column_letter(col_idx)].width = max_len + 4
+
+    wb.save(str(output_path))
+
+
+def _compute_fis_standard_rows(
+    bochk_hkd: dict[str, dict[str, float]],
+    bochk_usd: dict[str, dict[str, float]],
+    bochk_fx: dict[str, dict[str, float]] | None = None,
+    bochk_ratesheet: dict[str, dict[str, float]] | None = None,
+) -> list[dict]:
+    """按 FIS_Standard_FX 格式生成无 markup / markdown 的汇率行。
+
+    对每个白名单币对 FROM/TO：
+      - 正向行 Rate = BOCHK 客户卖出价 (Bid/F)，不乘任何 markdown / markup 因子；
+      - 紧跟一条反向行 TO/FROM，Rate = 1 / 客户买入价 (Ask/H)，
+        四舍五入保留 5 位小数（如新增 HKD/USD 行）。
+
+    Args:
+        bochk_hkd: {币种代码: {"bid": F, "ask": H}} 港币电汇牌价字典
+        bochk_usd: {"FROM/TO": {"bid": F, "ask": H}} 美元电汇牌价字典
+        bochk_fx: {币种代码: {"bid": F, "ask": H}} 港币现钞牌价字典，可选
+        bochk_ratesheet: {币种代码: {"bid": rate, "ask": rate}} PDF 牌价，可选
+
+    Returns:
+        行字典列表，含 from_ccy / to_ccy / rate
+    """
+    raw_rows = [
+        {
+            "from_ccy": pair_key.split("/", 1)[0],
+            "to_ccy": pair_key.split("/", 1)[1],
+            "bid": bid,
+            "ask": ask,
+        }
+        for pair_key, bid, ask in _collect_raw_pair_rates(
+            bochk_hkd, bochk_usd, bochk_fx, bochk_ratesheet,
+        )
+    ]
+    forward_rows = _sort_rows(_filter_rows(raw_rows))
+
+    rows: list[dict] = []
+    for row_data in forward_rows:
+        bid = row_data["bid"]
+        ask = row_data["ask"]
+        if ask <= 0:
+            raise ValueError(
+                f"{row_data['from_ccy']}/{row_data['to_ccy']} 客户买入价非正数 "
+                f"({ask})，无法计算反向汇率"
+            )
+        rows.append({
+            "from_ccy": row_data["from_ccy"],
+            "to_ccy": row_data["to_ccy"],
+            "rate": bid,
+            "direction": "forward",
+        })
+        rows.append({
+            "from_ccy": row_data["to_ccy"],
+            "to_ccy": row_data["from_ccy"],
+            "rate": float(
+                (Decimal("1") / Decimal(str(ask))).quantize(
+                    FIS_REVERSE_RATE_QUANT, rounding=ROUND_HALF_UP,
+                )
+            ),
+            "direction": "reverse",
+        })
+    return rows
+
+
+def _write_fis_standard_xlsx(
+    rows: list[dict],
+    output_path: Path,
+) -> None:
+    """基于 templates/FIS_Standard_FX.xlsx 生成无 markup / markdown 的汇率表。
+
+    保留模板的 sheet 名、表头与单元格样式，清空模板示例数据行后写入
+    From Ccy / To Ccy / Rate。
+
+    Args:
+        rows: _compute_fis_standard_rows 生成的行字典列表
+        output_path: 输出文件路径
+    """
+    if not FIS_TEMPLATE_PATH.exists():
+        raise FileNotFoundError(f"FIS 汇率模板不存在: {FIS_TEMPLATE_PATH}")
+
+    wb = load_workbook(str(FIS_TEMPLATE_PATH))
+    ws = wb[FIS_SHEET_NAME] if FIS_SHEET_NAME in wb.sheetnames else wb.active
+    actual_headers = [ws.cell(row=1, column=i).value for i in range(1, 4)]
+    if actual_headers != FIS_HEADERS:
+        raise ValueError(
+            f"FIS 模板表头不符: {actual_headers}，期望 {FIS_HEADERS}"
+        )
+
+    # 记录模板示例数据行的样式，清掉示例行后复用到真实数据行
+    row_style = [copy(ws.cell(row=2, column=i)._style) for i in range(1, 4)]
+    if ws.max_row >= 2:
+        ws.delete_rows(2, ws.max_row - 1)
+
+    for row_idx, row_data in enumerate(rows, start=2):
+        values = (row_data["from_ccy"], row_data["to_ccy"], row_data["rate"])
+        for col_idx, value in enumerate(values, start=1):
+            cell = ws.cell(row=row_idx, column=col_idx, value=value)
+            cell._style = copy(row_style[col_idx - 1])
 
     wb.save(str(output_path))
 
@@ -1080,6 +1187,56 @@ def _save_snapshot(
 # 主流程
 # ---------------------------------------------------------------------------
 
+def _fetch_bochk_raw_bundle(
+    date_str: str,
+    errors: list[str],
+    save_ratesheet_pdf: Path | None = None,
+) -> tuple[
+    dict[str, dict[str, float]],
+    dict[str, dict[str, float]],
+    dict[str, dict[str, float]],
+    dict[str, dict[str, float]],
+    dict[str, str],
+]:
+    """抓取 BOCHK 全部四类牌价并转成原始字典，同时返回各来源更新时间。
+
+    Args:
+        date_str: 目标日期 YYYYMMDD，用于校验是否为当日汇率
+        errors: 错误信息收集列表
+        save_ratesheet_pdf: 可选，解析成功后保存汇率表 PDF 原件
+
+    Returns:
+        (bochk_hkd_raw, bochk_usd_raw, bochk_fx_raw, bochk_ratesheet_raw,
+         bochk_update_times)
+    """
+    bochk_rates, upd_hkd = _collect_bochk_rates(date_str, errors)
+    bochk_hkd_raw = _bochk_to_raw_dict(bochk_rates)
+    logger.info("[RE] BOCHK-HKD: %d 种货币", len(bochk_hkd_raw))
+
+    bochk_usd_rates, upd_usd = _collect_bochk_usd_rates(date_str, errors)
+    bochk_usd_raw = _bochk_usd_to_raw_dict(bochk_usd_rates)
+    logger.info("[RE] BOCHK-USD: %d 个货币对", len(bochk_usd_raw))
+
+    bochk_fx_rates, upd_fx = _collect_bochk_fx_rates(date_str, errors)
+    bochk_fx_raw = _bochk_fx_to_raw_dict(bochk_fx_rates)
+    logger.info("[RE] BOCHK-FX: %d 种货币", len(bochk_fx_raw))
+
+    bochk_ratesheet_rates, upd_ratesheet = _collect_bochk_ratesheet(
+        date_str, errors, save_path=save_ratesheet_pdf,
+    )
+    bochk_ratesheet_raw = _bochk_ratesheet_to_raw_dict(bochk_ratesheet_rates)
+    logger.info("[RE] BOCHK-RATESHEET: %d 种货币", len(bochk_ratesheet_raw))
+
+    bochk_update_times = {
+        "HKD": upd_hkd, "USD": upd_usd, "FX": upd_fx,
+        "RATESHEET": upd_ratesheet,
+    }
+    return (
+        bochk_hkd_raw, bochk_usd_raw, bochk_fx_raw,
+        bochk_ratesheet_raw, bochk_update_times,
+    )
+
+
 def process_rate_export(
     date_str: str | None = None,
     mailbox: str | None = None,
@@ -1113,6 +1270,8 @@ def process_rate_export(
           - date_str: 日期字符串 YYYYMMDD
           - date_val: dt.date 日期对象
           - custom_path: 自定义汇率 xlsx 文件路径
+          - fis_standard_fx_path: FIS 标准汇率(无 markup/markdown) xlsx 文件路径
+          - fis_standard_fx_rows: FIS 标准汇率行列表
           - ratesheet_pdf_path: BOCHK 汇率表 PDF 附件路径，缺失时为 None
           - custom_rows: 自定义汇率行列表
           - bochk_hkd_raw: BOCHK 港币原始汇率字典
@@ -1171,30 +1330,10 @@ def process_rate_export(
             date_str, snapshot_path.name, snapshot.get("created_at", "未知时间"),
         )
     else:
-        bochk_rates, upd_hkd = _collect_bochk_rates(date_str, errors)
-        bochk_hkd_raw = _bochk_to_raw_dict(bochk_rates)
-        logger.info("[RE] BOCHK-HKD: %d 种货币", len(bochk_hkd_raw))
-
-        bochk_usd_rates, upd_usd = _collect_bochk_usd_rates(date_str, errors)
-        bochk_usd_raw = _bochk_usd_to_raw_dict(bochk_usd_rates)
-        logger.info("[RE] BOCHK-USD: %d 个货币对", len(bochk_usd_raw))
-
-        bochk_fx_rates, upd_fx = _collect_bochk_fx_rates(date_str, errors)
-        bochk_fx_raw = _bochk_fx_to_raw_dict(bochk_fx_rates)
-        logger.info("[RE] BOCHK-FX: %d 种货币", len(bochk_fx_raw))
-
-        bochk_ratesheet_rates, upd_ratesheet = _collect_bochk_ratesheet(
-            date_str, errors, save_path=ratesheet_pdf_path,
-        )
-        bochk_ratesheet_raw = _bochk_ratesheet_to_raw_dict(bochk_ratesheet_rates)
-        logger.info(
-            "[RE] BOCHK-RATESHEET: %d 种货币", len(bochk_ratesheet_raw),
-        )
-
-        bochk_update_times = {
-            "HKD": upd_hkd, "USD": upd_usd, "FX": upd_fx,
-            "RATESHEET": upd_ratesheet,
-        }
+        (
+            bochk_hkd_raw, bochk_usd_raw, bochk_fx_raw,
+            bochk_ratesheet_raw, bochk_update_times,
+        ) = _fetch_bochk_raw_bundle(date_str, errors, ratesheet_pdf_path)
 
         custom_rows_raw = _compute_custom_rows(
             bochk_hkd_raw, bochk_usd_raw, bochk_fx_raw, bochk_ratesheet_raw,
@@ -1233,6 +1372,17 @@ def process_rate_export(
         )
         errors.append(msg)
         logger.warning("[RE] %s", msg)
+
+    # 先生成无 markup / markdown 的 FIS 标准汇率表（仅保存在 temp，不上传/不随邮件发送）
+    fis_rows = _compute_fis_standard_rows(
+        bochk_hkd_raw, bochk_usd_raw, bochk_fx_raw, bochk_ratesheet_raw,
+    )
+    fis_path = out_dir / f"FIS_Standard_FX_{date_str}.xlsx"
+    if snapshot and fis_path.exists():
+        logger.info("[RE] 复用 FIS 标准汇率文件: %s (%d 行)", fis_path.name, len(fis_rows))
+    else:
+        _write_fis_standard_xlsx(fis_rows, fis_path)
+        logger.info("[RE] 生成 FIS 标准汇率(无 markup/markdown): %s (%d 行)", fis_path.name, len(fis_rows))
 
     custom_path = out_dir / f"自定义汇率{yymmdd}.xlsx"
     if snapshot:
@@ -1290,6 +1440,8 @@ def process_rate_export(
         "date_str": date_str,
         "date_val": date_val,
         "custom_path": custom_path,
+        "fis_standard_fx_path": fis_path,
+        "fis_standard_fx_rows": fis_rows,
         "ratesheet_pdf_path": (
             ratesheet_pdf_path if ratesheet_pdf_path.exists() else None
         ),
@@ -1301,6 +1453,84 @@ def process_rate_export(
         "bochk_update_times": bochk_update_times,
         "screenshots": screenshots,
         "errors": errors,
+    }
+
+
+def generate_fis_standard_fx_only(
+    date_str: str | None = None,
+    output_dir: str | None = None,
+    send_error_notify: bool = True,
+) -> dict:
+    """单独抓取 BOCHK 牌价，直接生成 FIS_Standard_FX_<YYYYMMDD>.xlsx。
+
+    不写自定义汇率表 / 快照 / 截图 / PDF 原件，也不上传 SMB/SFTP、不发邮件；
+    有关键数据异常时不生成文件，按需发企业微信错误通知并交给调用方以退出码 1 结束。
+
+    Args:
+        date_str: YYYYMMDD 格式日期，None 表示今天
+        output_dir: 输出目录，默认 ./temp
+        send_error_notify: 出错时是否发送企业微信通知，默认 True
+
+    Returns:
+        含 fis_standard_fx_path / fis_standard_fx_rows / errors 的字典；
+        异常时 fis_standard_fx_path 为 None
+    """
+    if date_str is None:
+        date_str = dt.date.today().strftime("%Y%m%d")
+
+    out_dir = Path(output_dir) if output_dir else Path.cwd() / "temp"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    logger.info(
+        "[RE] 单独生成 FIS 标准汇率, date=%s, 输出目录=%s", date_str, out_dir,
+    )
+
+    errors: list[str] = []
+    (
+        bochk_hkd_raw, bochk_usd_raw, bochk_fx_raw,
+        bochk_ratesheet_raw, _bochk_update_times,
+    ) = _fetch_bochk_raw_bundle(date_str, errors)
+
+    fis_rows = _compute_fis_standard_rows(
+        bochk_hkd_raw, bochk_usd_raw, bochk_fx_raw, bochk_ratesheet_raw,
+    )
+    missing = _missing_pairs([
+        r for r in fis_rows if r["direction"] == "forward"
+    ])
+    if missing:
+        msg = (
+            "RATE_PAIRS 中配置的币对未取到数据: " + ", ".join(missing) +
+            "（BOCHK 电汇/美元/现钞牌价及非主要货币汇率表 PDF 均无该币对）"
+        )
+        errors.append(msg)
+        logger.warning("[RE] %s", msg)
+
+    if errors:
+        logger.error("[RE] FIS 标准汇率抓取异常，未生成文件: %d 条错误", len(errors))
+        for idx, e in enumerate(errors, start=1):
+            logger.error("[RE] 错误 %d/%d: %s", idx, len(errors), e)
+        if send_error_notify:
+            error_lines = [f"【FIS 标准汇率异常 {date_str}】"]
+            error_lines += [f"  - {e}" for e in errors]
+            try:
+                send_error("\n".join(error_lines))
+            except Exception as exc:
+                logger.error("[RE] 企业微信错误通知发送失败: %s", exc)
+        return {
+            "fis_standard_fx_path": None,
+            "fis_standard_fx_rows": fis_rows,
+            "errors": errors,
+        }
+
+    fis_path = out_dir / f"FIS_Standard_FX_{date_str}.xlsx"
+    _write_fis_standard_xlsx(fis_rows, fis_path)
+    logger.info(
+        "[RE] 已生成 FIS 标准汇率(无 markup/markdown): %s (%d 行)",
+        fis_path, len(fis_rows),
+    )
+    return {
+        "fis_standard_fx_path": fis_path,
+        "fis_standard_fx_rows": fis_rows,
+        "errors": [],
     }
 
 

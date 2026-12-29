@@ -14,6 +14,8 @@ main.py - FX 汇率邮件发送入口
     uv run fxmail --force              # 强制重抓 BOCHK + 覆盖 SMB/SFTP，照常发邮件
     uv run baserate-update            # 单独更新利率+上传 SFTP+每次发完成播报
     uv run baserate-update -d 20261009 --force  # 指定日期、强制生成并上传
+    uv run fis-standard-fx            # 单独抓 BOCHK 生成 temp/FIS_Standard_FX_yyyymmdd.xlsx
+    uv run fis-standard-fx -d 20261009      # 指定日期
 
 日志：
     运行日志同时写入控制台和文件（默认 ./logs/fx_YYYYMMDD.log，
@@ -111,6 +113,7 @@ from rate_export import (
     DEFAULT_MARKDOWN_FACTOR,
     MARKDOWN_FACTORS,
     RATESHEET_PAIR_MAP,
+    generate_fis_standard_fx_only,
     process_rate_export,
     update_base_rate_only,
 )
@@ -927,7 +930,12 @@ def _capture_rate_files(args: argparse.Namespace, date_str: str) -> int:
         print("错误: 汇率抓取存在异常，详见日志", file=sys.stderr)
         return 1
 
-    generated = [str(p) for p in (result.get("custom_path"),) if p]
+    generated = [
+        str(p) for p in (
+            result.get("fis_standard_fx_path"),
+            result.get("custom_path"),
+        ) if p
+    ]
     logger.info(
         "[FX] 汇率抓取完成，已生成: %s", ", ".join(generated) or "(无)",
     )
@@ -1578,6 +1586,72 @@ def rate_update_main() -> None:
         sys.exit(1)
 
     sys.exit(_run_rate_update_mode(args, date_str))
+
+
+def fis_standard_fx_main() -> None:
+    """fis-standard-fx 命令入口：只抓 BOCHK 生成 FIS_Standard_FX_yyyymmdd.xlsx。"""
+    parser = argparse.ArgumentParser(
+        description="单独抓取 BOCHK 牌价并生成 FIS_Standard_FX_yyyymmdd.xlsx"
+    )
+    parser.add_argument(
+        "--date", "-d",
+        help="指定日期 YYYYMMDD，默认今天",
+    )
+    parser.add_argument(
+        "--no-wechat",
+        action="store_true",
+        help="不发送企业微信错误通知",
+    )
+    parser.add_argument(
+        "--log-level",
+        help="日志级别 DEBUG/INFO/WARNING/ERROR，默认 INFO（也可用 LOG_LEVEL）",
+    )
+    parser.add_argument(
+        "--log-dir",
+        help="日志目录，默认 ./logs（也可用 LOG_DIR）",
+    )
+    args = parser.parse_args()
+
+    setup_logging(level=args.log_level, log_dir=args.log_dir, force=True)
+    logger.info(
+        "[FX] 命令行参数(fis-standard-fx): date=%s, no_wechat=%s, log_level=%s",
+        args.date or "(今天)", args.no_wechat, args.log_level or "(默认 INFO)",
+    )
+    logger.info("[FX] 日志文件: %s", log_file_path() or "(仅控制台)")
+
+    date_str = args.date or dt.date.today().strftime("%Y%m%d")
+    try:
+        _date_display(date_str)
+    except ValueError:
+        logger.error("日期格式不正确 %s (应为 YYYYMMDD)", date_str)
+        print(f"错误: 日期格式不正确 {date_str} (应为 YYYYMMDD)", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        result = generate_fis_standard_fx_only(
+            date_str=date_str,
+            send_error_notify=not args.no_wechat,
+        )
+    except Exception as exc:
+        logger.error("[FX] FIS 标准汇率生成失败:\n%s", traceback.format_exc())
+        if not args.no_wechat:
+            try:
+                send_error(
+                    f"【FIS 标准汇率异常 {date_str}】"
+                    f"{type(exc).__name__}: {exc}"
+                )
+            except Exception as we:
+                logger.error("[FX] 企业微信错误通知发送失败: %s", we)
+        print(f"错误: FIS 标准汇率生成失败: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    if result.get("errors"):
+        for err in result["errors"]:
+            print(f"错误: {err}", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"已生成: {result['fis_standard_fx_path']}")
+    sys.exit(0)
 
 
 if __name__ == "__main__":

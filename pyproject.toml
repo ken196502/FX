@@ -18,6 +18,7 @@ dependencies = [
 [project.scripts]
 fxmail = "main:main"
 baserate-update = "main:rate_update_main"
+fis-standard-fx = "main:fis_standard_fx_main"
 
 [build-system]
 requires = ["hatchling"]
