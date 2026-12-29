@@ -14,8 +14,8 @@ main.py - FX 汇率邮件发送入口
     uv run fxmail --force              # 强制重抓 BOCHK + 覆盖 SMB/SFTP，照常发邮件
     uv run baserate-update            # 单独更新利率+上传 SFTP+每次发完成播报
     uv run baserate-update -d 20261009 --force  # 指定日期、强制生成并上传
-    uv run fis-standard-fx            # 单独抓 BOCHK 生成 temp/FIS_Standard_FX_yyyymmdd.xlsx
-    uv run fis-standard-fx -d 20261009      # 指定日期
+    uv run fis-standard-fx            # 单独抓 BOCHK 上传 FIS_Standard_FX_yyyymmdd.xlsx 到共享盘
+    uv run fis-standard-fx -d 20261009 --force  # 指定日期、覆盖共享盘同名文件
 
 日志：
     运行日志同时写入控制台和文件（默认 ./logs/fx_YYYYMMDD.log，
@@ -910,6 +910,7 @@ def _capture_rate_files(args: argparse.Namespace, date_str: str) -> int:
             date_str=date_str,
             send_error_notify=not args.no_wechat,
             reuse_daily=not (args.no_reuse or getattr(args, "force", False)),
+            fis_force=getattr(args, "force", False),
         )
     except Exception as exc:
         logger.error("[FX] 汇率抓取失败: %s\n%s", exc, traceback.format_exc())
@@ -1151,6 +1152,7 @@ def _run_default_flow(args: argparse.Namespace, date_str: str) -> int:
             date_str=date_str,
             send_error_notify=not args.no_wechat,
             reuse_daily=not (args.no_reuse or getattr(args, "force", False)),
+            fis_force=getattr(args, "force", False),
         )
     except Exception as exc:
         tb_text = traceback.format_exc()
@@ -1589,13 +1591,18 @@ def rate_update_main() -> None:
 
 
 def fis_standard_fx_main() -> None:
-    """fis-standard-fx 命令入口：只抓 BOCHK 生成 FIS_Standard_FX_yyyymmdd.xlsx。"""
+    """fis-standard-fx 命令入口：抓 BOCHK 生成 FIS_Standard_FX 并上传到共享盘。"""
     parser = argparse.ArgumentParser(
-        description="单独抓取 BOCHK 牌价并生成 FIS_Standard_FX_yyyymmdd.xlsx"
+        description="单独抓取 BOCHK 牌价并上传 FIS_Standard_FX_yyyymmdd.xlsx 到共享盘"
     )
     parser.add_argument(
         "--date", "-d",
         help="指定日期 YYYYMMDD，默认今天",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="覆盖共享盘上已存在的同名文件（默认同大小则跳过）",
     )
     parser.add_argument(
         "--no-wechat",
@@ -1614,8 +1621,10 @@ def fis_standard_fx_main() -> None:
 
     setup_logging(level=args.log_level, log_dir=args.log_dir, force=True)
     logger.info(
-        "[FX] 命令行参数(fis-standard-fx): date=%s, no_wechat=%s, log_level=%s",
-        args.date or "(今天)", args.no_wechat, args.log_level or "(默认 INFO)",
+        "[FX] 命令行参数(fis-standard-fx): date=%s, force=%s, no_wechat=%s, "
+        "log_level=%s",
+        args.date or "(今天)", args.force, args.no_wechat,
+        args.log_level or "(默认 INFO)",
     )
     logger.info("[FX] 日志文件: %s", log_file_path() or "(仅控制台)")
 
@@ -1631,6 +1640,7 @@ def fis_standard_fx_main() -> None:
         result = generate_fis_standard_fx_only(
             date_str=date_str,
             send_error_notify=not args.no_wechat,
+            force=args.force,
         )
     except Exception as exc:
         logger.error("[FX] FIS 标准汇率生成失败:\n%s", traceback.format_exc())
@@ -1645,12 +1655,15 @@ def fis_standard_fx_main() -> None:
         print(f"错误: FIS 标准汇率生成失败: {exc}", file=sys.stderr)
         sys.exit(1)
 
+    paths = result["fis_standard_fx_path"] or []
+    if isinstance(paths, str):
+        paths = [paths]
+    if paths:
+        print("已上传到共享盘:\n  " + "\n  ".join(paths))
     if result.get("errors"):
         for err in result["errors"]:
             print(f"错误: {err}", file=sys.stderr)
         sys.exit(1)
-
-    print(f"已生成: {result['fis_standard_fx_path']}")
     sys.exit(0)
 
 

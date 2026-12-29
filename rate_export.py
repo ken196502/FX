@@ -37,6 +37,7 @@ import os
 import re
 from copy import copy
 from decimal import Decimal, ROUND_HALF_UP
+from io import BytesIO
 from pathlib import Path
 
 from log_setup import get_logger
@@ -916,18 +917,17 @@ def _compute_fis_standard_rows(
     return rows
 
 
-def _write_fis_standard_xlsx(
-    rows: list[dict],
-    output_path: Path,
-) -> None:
-    """基于 templates/FIS_Standard_FX.xlsx 生成无 markup / markdown 的汇率表。
+def _build_fis_standard_xlsx_bytes(rows: list[dict]) -> bytes:
+    """基于 templates/FIS_Standard_FX.xlsx 生成无 markup / markdown 的汇率表字节。
 
     保留模板的 sheet 名、表头与单元格样式，清空模板示例数据行后写入
-    From Ccy / To Ccy / Rate。
+    From Ccy / To Ccy / Rate。不落本地文件，供直接上传共享盘使用。
 
     Args:
         rows: _compute_fis_standard_rows 生成的行字典列表
-        output_path: 输出文件路径
+
+    Returns:
+        xlsx 文件字节
     """
     if not FIS_TEMPLATE_PATH.exists():
         raise FileNotFoundError(f"FIS 汇率模板不存在: {FIS_TEMPLATE_PATH}")
@@ -951,7 +951,17 @@ def _write_fis_standard_xlsx(
             cell = ws.cell(row=row_idx, column=col_idx, value=value)
             cell._style = copy(row_style[col_idx - 1])
 
-    wb.save(str(output_path))
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _write_fis_standard_xlsx(
+    rows: list[dict],
+    output_path: Path,
+) -> None:
+    """基于模板生成 FIS 标准汇率表并写到本地路径（默认流程用）。"""
+    output_path.write_bytes(_build_fis_standard_xlsx_bytes(rows))
 
 
 def _write_base_rate_xlsx(
@@ -1244,6 +1254,7 @@ def process_rate_export(
     send_error_notify: bool = True,
     capture_screenshots: bool = True,
     reuse_daily: bool = True,
+    fis_force: bool = False,
 ) -> dict:
     """从 BOCHK 获取汇率并按 TFISF Excel 公式计算自定义汇率，生成 xlsx 文件。
 
@@ -1264,13 +1275,16 @@ def process_rate_export(
             默认 True；截图失败只记录警告，不影响主流程
         reuse_daily: 是否复用当日快照（自定义汇率与截图），
             默认 True；False 则强制重新抓取 BOCHK 并重新生成文件
+        fis_force: FIS 标准汇率上传到两个共享盘时是否覆盖同名文件，默认 False
 
     Returns:
         包含以下键的字典：
           - date_str: 日期字符串 YYYYMMDD
           - date_val: dt.date 日期对象
           - custom_path: 自定义汇率 xlsx 文件路径
-          - fis_standard_fx_path: FIS 标准汇率(无 markup/markdown) xlsx 文件路径
+          - fis_standard_fx_path: FIS 标准汇率(无 markup/markdown) 本地 xlsx 路径
+          - fis_standard_fx_remote_paths: FIS 上传到的两个共享盘远端路径列表
+          - fis_standard_fx_upload_errors: FIS 各共享盘独立上传错误列表
           - fis_standard_fx_rows: FIS 标准汇率行列表
           - ratesheet_pdf_path: BOCHK 汇率表 PDF 附件路径，缺失时为 None
           - custom_rows: 自定义汇率行列表
@@ -1373,7 +1387,8 @@ def process_rate_export(
         errors.append(msg)
         logger.warning("[RE] %s", msg)
 
-    # 先生成无 markup / markdown 的 FIS 标准汇率表（仅保存在 temp，不上传/不随邮件发送）
+    # 先生成无 markup / markdown 的 FIS 标准汇率表，保存到 temp 并上传到两个共享盘
+    # （FIS 专用与 HKEx 印花税汇率 FXRATE 同路径），不随邮件发送
     fis_rows = _compute_fis_standard_rows(
         bochk_hkd_raw, bochk_usd_raw, bochk_fx_raw, bochk_ratesheet_raw,
     )
@@ -1383,6 +1398,29 @@ def process_rate_export(
     else:
         _write_fis_standard_xlsx(fis_rows, fis_path)
         logger.info("[RE] 生成 FIS 标准汇率(无 markup/markdown): %s (%d 行)", fis_path.name, len(fis_rows))
+
+    # 两个共享盘各自独立处理：一个失败不影响另一个，也不阻断主流程
+    fis_remote_paths: list[str] = []
+    fis_upload_errors: list[str] = []
+    try:
+        from smb_upload import upload_fis_bytes
+
+        upload_result = upload_fis_bytes(
+            fis_path.read_bytes(), fis_path.name, force=fis_force,
+        )
+        fis_remote_paths = upload_result["paths"]
+        fis_upload_errors = upload_result["errors"]
+        logger.info(
+            "[RE] FIS 标准汇率上传共享盘(%d 行): 成功/跳过 %d 个, 失败 %d 个: %s",
+            len(fis_rows), len(fis_remote_paths), len(fis_upload_errors),
+            ", ".join(fis_remote_paths) or "(无)",
+        )
+        for idx, e in enumerate(fis_upload_errors, start=1):
+            logger.error("[RE] FIS 上传错误 %d/%d: %s", idx, len(fis_upload_errors), e)
+    except Exception as exc:
+        msg = f"FIS 标准汇率上传共享盘失败: {type(exc).__name__}: {exc}"
+        fis_upload_errors.append(msg)
+        logger.error("[RE] %s", msg)
 
     custom_path = out_dir / f"自定义汇率{yymmdd}.xlsx"
     if snapshot:
@@ -1415,9 +1453,10 @@ def process_rate_export(
     else:
         logger.info("[RE] 已禁用页面截图")
 
-    if errors and send_error_notify:
+    all_errors = list(errors) + [f"FIS 上传: {e}" for e in fis_upload_errors]
+    if all_errors and send_error_notify:
         error_lines = [f"【汇率导出异常 {date_str}】"]
-        for e in errors:
+        for e in all_errors:
             error_lines.append(f"  - {e}")
         try:
             send_error("\n".join(error_lines))
@@ -1425,10 +1464,10 @@ def process_rate_export(
             logger.error("[RE] 企业微信错误通知发送失败: %s", exc)
 
     elapsed = (dt.datetime.now() - started_at).total_seconds()
-    if errors:
-        logger.error("[RE] 汇率整合导出完成(有异常): 错误 %d 条", len(errors))
-        for idx, e in enumerate(errors, start=1):
-            logger.error("[RE] 错误 %d/%d: %s", idx, len(errors), e)
+    if all_errors:
+        logger.error("[RE] 汇率整合导出完成(有异常): 错误 %d 条", len(all_errors))
+        for idx, e in enumerate(all_errors, start=1):
+            logger.error("[RE] 错误 %d/%d: %s", idx, len(all_errors), e)
     else:
         logger.info("[RE] 汇率整合导出完成，本次无数据异常")
     logger.info(
@@ -1441,6 +1480,8 @@ def process_rate_export(
         "date_val": date_val,
         "custom_path": custom_path,
         "fis_standard_fx_path": fis_path,
+        "fis_standard_fx_remote_paths": fis_remote_paths,
+        "fis_standard_fx_upload_errors": fis_upload_errors,
         "fis_standard_fx_rows": fis_rows,
         "ratesheet_pdf_path": (
             ratesheet_pdf_path if ratesheet_pdf_path.exists() else None
@@ -1458,31 +1499,32 @@ def process_rate_export(
 
 def generate_fis_standard_fx_only(
     date_str: str | None = None,
-    output_dir: str | None = None,
     send_error_notify: bool = True,
+    force: bool = False,
 ) -> dict:
-    """单独抓取 BOCHK 牌价，直接生成 FIS_Standard_FX_<YYYYMMDD>.xlsx。
+    """单独抓取 BOCHK 牌价，直接生成 FIS_Standard_FX_<YYYYMMDD>.xlsx 到共享盘。
 
-    不写自定义汇率表 / 快照 / 截图 / PDF 原件，也不上传 SMB/SFTP、不发邮件；
-    有关键数据异常时不生成文件，按需发企业微信错误通知并交给调用方以退出码 1 结束。
+    文件内容在内存中生成，不落本地 temp，也不写自定义汇率表 / 快照 / 截图 /
+    PDF 原件，不发邮件。上传到两个 SMB（远端均为 <目录>/<文件名>）：
+    FIS 专用（后缀 _FIS 配置）与默认 SMB（与 HKEx 印花税汇率 FXRATE 同路径）。
+    两个共享盘各自独立处理：已存在同名文件即跳过（除非 force），一个失败不
+    影响另一个，失败目标各自记入 errors 并按需发企业微信通知；有关键数据异常
+    时不上传，交给调用方以退出码 1 结束。
 
     Args:
         date_str: YYYYMMDD 格式日期，None 表示今天
-        output_dir: 输出目录，默认 ./temp
         send_error_notify: 出错时是否发送企业微信通知，默认 True
+        force: True 时覆盖共享盘同名文件
 
     Returns:
-        含 fis_standard_fx_path / fis_standard_fx_rows / errors 的字典；
-        异常时 fis_standard_fx_path 为 None
+        含 fis_standard_fx_path（成功/跳过的远端路径列表）/ fis_standard_fx_rows
+        / errors（数据异常或各目标独立上传错误）的字典；数据异常时
+        fis_standard_fx_path 为 None
     """
     if date_str is None:
         date_str = dt.date.today().strftime("%Y%m%d")
 
-    out_dir = Path(output_dir) if output_dir else Path.cwd() / "temp"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    logger.info(
-        "[RE] 单独生成 FIS 标准汇率, date=%s, 输出目录=%s", date_str, out_dir,
-    )
+    logger.info("[RE] 单独生成 FIS 标准汇率到共享盘, date=%s", date_str)
 
     errors: list[str] = []
     (
@@ -1521,16 +1563,32 @@ def generate_fis_standard_fx_only(
             "errors": errors,
         }
 
-    fis_path = out_dir / f"FIS_Standard_FX_{date_str}.xlsx"
-    _write_fis_standard_xlsx(fis_rows, fis_path)
+    from smb_upload import upload_fis_bytes
+
+    filename = f"FIS_Standard_FX_{date_str}.xlsx"
+    content = _build_fis_standard_xlsx_bytes(fis_rows)
+    upload_result = upload_fis_bytes(content, filename, force=force)
+    remote_paths = upload_result["paths"]
+    upload_errors = upload_result["errors"]
     logger.info(
-        "[RE] 已生成 FIS 标准汇率(无 markup/markdown): %s (%d 行)",
-        fis_path, len(fis_rows),
+        "[RE] FIS 标准汇率上传共享盘完成(%d 行): 成功/跳过 %d 个, 失败 %d 个: %s",
+        len(fis_rows), len(remote_paths), len(upload_errors),
+        ", ".join(remote_paths) or "(无)",
     )
+    if upload_errors:
+        for idx, e in enumerate(upload_errors, start=1):
+            logger.error("[RE] FIS 上传错误 %d/%d: %s", idx, len(upload_errors), e)
+        if send_error_notify:
+            error_lines = [f"【FIS 标准汇率上传异常 {date_str}】"]
+            error_lines += [f"  - {e}" for e in upload_errors]
+            try:
+                send_error("\n".join(error_lines))
+            except Exception as exc:
+                logger.error("[RE] 企业微信错误通知发送失败: %s", exc)
     return {
-        "fis_standard_fx_path": fis_path,
+        "fis_standard_fx_path": remote_paths,
         "fis_standard_fx_rows": fis_rows,
-        "errors": [],
+        "errors": upload_errors,
     }
 
 

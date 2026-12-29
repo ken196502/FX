@@ -120,26 +120,19 @@ def _parse_smb_target() -> tuple[str, str]:
 
 
 @contextmanager
-def _open_tree():
-    """建立 SMB 连接、登录并连上共享目录，退出时自动断开。
+def _connect_tree(server: str, share: str, user: str, pwd: str):
+    """用指定的服务器/共享/凭据建立 SMB 连接并挂载共享，退出时自动断开。
 
     Yields:
         smbprotocol.tree.TreeConnect 对象
 
     Raises:
-        RuntimeError: SMB 未配置、连接/登录/挂载共享失败
+        RuntimeError: 连接/登录/挂载共享失败
     """
-    if not smb_enabled():
-        raise RuntimeError("SMB 未配置（缺少 SMB / SMB_USER）")
-
     # 延迟导入：未使用 SMB 时不必依赖 smbprotocol
     from smbprotocol.connection import Connection
     from smbprotocol.session import Session
     from smbprotocol.tree import TreeConnect
-
-    server, share = _parse_smb_target()
-    user = _smb_user()
-    pwd = _smb_pwd()
 
     connection = Connection(uuid.uuid4(), server, port=DEFAULT_SMB_PORT)
     try:
@@ -169,6 +162,90 @@ def _open_tree():
             f"SMB 连接/登录失败 (\\\\{server}\\{share}, {user}): "
             f"{type(exc).__name__}: {exc}"
         ) from exc
+
+
+@contextmanager
+def _open_tree():
+    """用默认 SMB 配置建立连接并挂载共享，退出时自动断开。
+
+    Yields:
+        smbprotocol.tree.TreeConnect 对象
+
+    Raises:
+        RuntimeError: SMB 未配置、连接/登录/挂载共享失败
+    """
+    if not smb_enabled():
+        raise RuntimeError("SMB 未配置（缺少 SMB / SMB_USER）")
+    server, share = _parse_smb_target()
+    user = _smb_user()
+    pwd = _smb_pwd()
+    with _connect_tree(server, share, user, pwd) as tree:
+        yield tree
+
+
+# ---------------------------------------------------------------------------
+# FIS 标准汇率专用 SMB 凭据（后缀 _FIS，与默认 SMB 账号隔离）
+# ---------------------------------------------------------------------------
+
+def _fis_smb_user() -> str:
+    return _env("SMB_USERNAME_FIS")
+
+
+def _fis_smb_pwd() -> str:
+    return _env("SMB_PASSWORD_FIS")
+
+
+def _fis_smb_share() -> str:
+    return _env("SMB_SHARE_FIS")
+
+
+def _fis_smb_remote_dir() -> str:
+    return _env("SMB_REMOTE_DIR_FIS")
+
+
+def fis_smb_enabled() -> bool:
+    """判断 .env 中是否配置了可用的 FIS 专用 SMB。
+
+    服务器沿用 SMB_SERVER（未单独设 SMB_SERVER_FIS），其余凭据/共享/目录
+    取后缀 _FIS 的变量。用户与密码、共享、远程目录都需存在。
+    """
+    return bool(
+        _smb_server() and _fis_smb_user() and _fis_smb_pwd()
+        and _fis_smb_share() and _fis_smb_remote_dir()
+    )
+
+
+def _fis_smb_target() -> tuple[str, str]:
+    """解析 FIS 专用 SMB 的 (server, share)，服务器默认沿用 SMB_SERVER。"""
+    server_raw = _env_first("SMB_SERVER_FIS", "SMB_SERVER")
+    share = _fis_smb_share()
+    if not share:
+        raise RuntimeError("FIS SMB 共享名未配置（SMB_SHARE_FIS 为空）")
+    # 若服务器地址本身带共享名，优先用地址里的共享名
+    normalized = server_raw.replace("\\", "/").strip().strip("/")
+    parts = [p for p in normalized.split("/") if p]
+    if len(parts) >= 2:
+        return parts[0], parts[1]
+    if not parts:
+        raise RuntimeError("FIS SMB 服务器未配置（SMB_SERVER 为空）")
+    return parts[0], share
+
+
+@contextmanager
+def _open_fis_tree():
+    """用 FIS 专用凭据建立 SMB 连接并挂载共享，退出时自动断开。
+
+    Raises:
+        RuntimeError: FIS SMB 配置不完整或连接失败
+    """
+    if not fis_smb_enabled():
+        raise RuntimeError(
+            "FIS SMB 未配置（需要 SMB_SERVER、SMB_USERNAME_FIS、"
+            "SMB_PASSWORD_FIS、SMB_SHARE_FIS、SMB_REMOTE_DIR_FIS）"
+        )
+    server, share = _fis_smb_target()
+    with _connect_tree(server, share, _fis_smb_user(), _fis_smb_pwd()) as tree:
+        yield tree
 
 
 def _is_not_found(exc: Exception) -> bool:
@@ -327,12 +404,12 @@ def _ensure_remote_dir(tree, remote_dir: str) -> str:
     return cur
 
 
-def _write_file(tree, local_path: Path, remote_path: str) -> None:
-    """把本地文件写入共享内指定路径（覆盖写，并回读校验大小）。
+def _write_bytes(tree, content: bytes, remote_path: str) -> None:
+    """把字节内容写入共享内指定路径（覆盖写，并回读校验大小）。
 
     Args:
         tree: TreeConnect 对象
-        local_path: 本地文件路径
+        content: 要写入的文件字节
         remote_path: 远端完整路径（共享内相对路径，含文件名）
 
     Raises:
@@ -350,8 +427,7 @@ def _write_file(tree, local_path: Path, remote_path: str) -> None:
 
     logger.info(
         "[SMB] 写入 %s -> %s (%.0f KB)",
-        local_path.name, remote_path,
-        local_path.stat().st_size / 1024,
+        remote_path.rsplit("/", 1)[-1], remote_path, len(content) / 1024,
     )
 
     remote_dir = remote_path.rsplit("/", 1)[0] if "/" in remote_path else ""
@@ -368,24 +444,27 @@ def _write_file(tree, local_path: Path, remote_path: str) -> None:
             create_disposition=CreateDisposition.FILE_OVERWRITE_IF,
             create_options=CreateOptions.FILE_NON_DIRECTORY_FILE,
         )
-        fh.write(local_path.read_bytes())
+        fh.write(content)
         fh.flush()
     except Exception as exc:
         raise RuntimeError(
-            f"SMB 上传失败 ({local_path.name} -> {remote_path}): "
-            f"{type(exc).__name__}: {exc}"
+            f"SMB 上传失败 ({remote_path}): {type(exc).__name__}: {exc}"
         ) from exc
     finally:
         fh.close()
 
     remote_size = _open_file_stat(tree, remote_path, directory=False)
-    local_size = local_path.stat().st_size
-    if remote_size != local_size:
+    if remote_size != len(content):
         raise RuntimeError(
             f"SMB 上传校验失败 ({remote_path}): "
-            f"远端 {remote_size} 字节 != 本地 {local_size} 字节"
+            f"远端 {remote_size} 字节 != 本地 {len(content)} 字节"
         )
     logger.info("[SMB] 上传完成: %s (%d 字节)", remote_path, remote_size)
+
+
+def _write_file(tree, local_path: Path, remote_path: str) -> None:
+    """把本地文件写入共享内指定路径（覆盖写，并回读校验大小）。"""
+    _write_bytes(tree, local_path.read_bytes(), remote_path)
 
 
 def upload_file(local_path: Path, remote_path: str) -> str:
@@ -470,3 +549,73 @@ def upload_rate_file(
                 )
         _write_file(tree, local_path, remote_path)
     return remote_path
+
+
+def _upload_fis_bytes_to_tree(
+    content: bytes,
+    filename: str,
+    base_raw: str,
+    tree_cm,
+    label: str,
+    force: bool = False,
+) -> str:
+    """把 FIS 文件字节上传到单个 SMB 目标（远端 <base>/<filename>）。"""
+    base = base_raw.replace("\\", "/").strip("/")
+    if not base:
+        raise RuntimeError(f"{label} 远端目录未配置")
+    remote_path = f"{base}/{filename}"
+
+    with tree_cm() as tree:
+        remote_size = _open_file_stat(tree, remote_path, directory=False)
+        if remote_size is not None and not force:
+            # 远端已存在即视为「已传过」，不覆盖（除非 force）
+            logger.info(
+                "[%s] 远端已存在同名文件，跳过上传: %s (%d 字节)",
+                label, remote_path, remote_size,
+            )
+            return remote_path
+        if remote_size is not None and force:
+            logger.info("[%s] force 覆盖远端同名文件: %s", label, remote_path)
+        _write_bytes(tree, content, remote_path)
+    return remote_path
+
+
+def upload_fis_bytes(
+    content: bytes,
+    filename: str,
+    force: bool = False,
+) -> dict[str, list[str]]:
+    """把 FIS 标准汇率文件内容上传到两个 SMB 目标（不落本地 temp）。
+
+    两个目标（远端均不按日期分层，固定为 <目录>/<filename>）：
+      1. FIS 专用：<SMB_REMOTE_DIR_FIS>/<filename>（后缀 _FIS 凭据）
+      2. 默认 SMB：<SMB_REMOTE_DIR>/<filename>（与 HKEx 印花税汇率 FXRATE 同路径）
+
+    远端已存在同名文件即跳过，不覆盖；只有 force=True 才覆盖。
+    两个目标完全独立处理：各自成功/跳过记入 paths，各自失败记入 errors，
+    一个失败不阻断另一个，也不抛汇总异常；由调用方分别展示与上报错误。
+
+    Args:
+        content: 要上传的文件字节（xlsx 内容）
+        filename: 远端文件名，如 FIS_Standard_FX_20261229.xlsx
+        force: True 时覆盖远端同名文件
+
+    Returns:
+        {"paths": 成功或跳过的远端路径列表, "errors": 各失败目标的独立错误信息列表}
+    """
+    targets = [
+        ("SMB-FIS", _open_fis_tree, _fis_smb_remote_dir),
+        ("SMB-FXRATE", _open_tree, _smb_remote_dir),
+    ]
+    remote_paths: list[str] = []
+    errors: list[str] = []
+    for label, tree_cm, get_base in targets:
+        try:
+            remote_path = _upload_fis_bytes_to_tree(
+                content, filename, get_base(), tree_cm, label, force=force,
+            )
+            remote_paths.append(remote_path)
+        except Exception as exc:
+            logger.error("[%s] FIS 上传失败: %s", label, exc)
+            errors.append(f"{label}: {type(exc).__name__}: {exc}")
+    return {"paths": remote_paths, "errors": errors}
