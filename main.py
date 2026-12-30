@@ -1593,11 +1593,16 @@ def rate_update_main() -> None:
 def fis_standard_fx_main() -> None:
     """fis-standard-fx 命令入口：抓 BOCHK 生成 FIS_Standard_FX 并上传到共享盘。"""
     parser = argparse.ArgumentParser(
-        description="单独抓取 BOCHK 牌价并上传 FIS_Standard_FX_yyyymmdd.xlsx 到共享盘"
+        description="从当日快照原始牌价生成 FIS_Standard_FX_yyyymmdd.xlsx 并上传共享盘"
     )
     parser.add_argument(
         "--date", "-d",
         help="指定日期 YYYYMMDD，默认今天",
+    )
+    parser.add_argument(
+        "--fresh",
+        action="store_true",
+        help="去 BOCHK 重新抓取原始牌价并写回当日快照（默认从 temp 快照读取）",
     )
     parser.add_argument(
         "--force",
@@ -1621,9 +1626,9 @@ def fis_standard_fx_main() -> None:
 
     setup_logging(level=args.log_level, log_dir=args.log_dir, force=True)
     logger.info(
-        "[FX] 命令行参数(fis-standard-fx): date=%s, force=%s, no_wechat=%s, "
-        "log_level=%s",
-        args.date or "(今天)", args.force, args.no_wechat,
+        "[FX] 命令行参数(fis-standard-fx): date=%s, fresh=%s, force=%s, "
+        "no_wechat=%s, log_level=%s",
+        args.date or "(今天)", args.fresh, args.force, args.no_wechat,
         args.log_level or "(默认 INFO)",
     )
     logger.info("[FX] 日志文件: %s", log_file_path() or "(仅控制台)")
@@ -1641,6 +1646,7 @@ def fis_standard_fx_main() -> None:
             date_str=date_str,
             send_error_notify=not args.no_wechat,
             force=args.force,
+            fresh=args.fresh,
         )
     except Exception as exc:
         logger.error("[FX] FIS 标准汇率生成失败:\n%s", traceback.format_exc())

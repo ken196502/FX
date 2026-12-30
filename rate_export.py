@@ -1193,6 +1193,114 @@ def _save_snapshot(
         )
 
 
+_RAW_BUNDLE_KEYS = (
+    "bochk_hkd_raw",
+    "bochk_usd_raw",
+    "bochk_fx_raw",
+    "bochk_ratesheet_raw",
+)
+
+
+def _load_raw_bundle_from_snapshot(
+    out_dir: Path,
+    date_str: str,
+) -> tuple[dict, dict, dict, dict, dict[str, str]]:
+    """从当日快照读取 BOCHK 四类原始牌价字典，供 FIS 标准汇率表构造使用。
+
+    快照不存在、日期不符或任一 raw 字典缺失/为空时抛 RuntimeError；
+    不做任何回退抓取 BOCHK。
+    """
+    snapshot_path = _snapshot_path(out_dir, date_str)
+    if not snapshot_path.exists():
+        raise RuntimeError(
+            f"当日原始汇率快照不存在: {snapshot_path}（需先运行 fxmail "
+            "或 fis-standard-fx --fresh 生成）"
+        )
+    try:
+        data = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise RuntimeError(
+            f"当日原始汇率快照读取失败: {snapshot_path.name} ({exc})"
+        ) from exc
+    if not isinstance(data, dict) or data.get("date_str") != date_str:
+        raise RuntimeError(
+            f"当日原始汇率快照日期不匹配(期望 {date_str}): {snapshot_path.name}"
+        )
+    bundle: list[dict] = []
+    for key in _RAW_BUNDLE_KEYS:
+        val = data.get(key)
+        if not isinstance(val, dict) or not val:
+            raise RuntimeError(
+                f"当日原始汇率快照缺少 {key}: {snapshot_path.name}"
+            )
+        bundle.append(val)
+    update_times = data.get("bochk_update_times") or {}
+    return (*bundle, update_times)
+
+
+def _save_raw_bundle_to_snapshot(
+    out_dir: Path,
+    date_str: str,
+    bochk_hkd_raw: dict,
+    bochk_usd_raw: dict,
+    bochk_fx_raw: dict,
+    bochk_ratesheet_raw: dict,
+    bochk_update_times: dict[str, str],
+) -> None:
+    """--fresh 抓取后把四类原始牌价写入当日快照，供默认模式复用。
+
+    保留已有快照的 custom_rows / prime_rate_data，不破坏 fxmail /
+    baserate-update 已写入的数据。
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_path = _snapshot_path(out_dir, date_str)
+    payload: dict = {}
+    if snapshot_path.exists():
+        try:
+            existing = json.loads(snapshot_path.read_text(encoding="utf-8"))
+            if isinstance(existing, dict) and existing.get("date_str") == date_str:
+                payload = existing
+        except Exception as exc:
+            logger.debug("[RE] 读取旧快照失败，将新建: %s", exc)
+    payload.update({
+        "date_str": date_str,
+        "created_at": dt.datetime.now().isoformat(timespec="seconds"),
+        "bochk_hkd_raw": bochk_hkd_raw,
+        "bochk_usd_raw": bochk_usd_raw,
+        "bochk_fx_raw": bochk_fx_raw,
+        "bochk_ratesheet_raw": bochk_ratesheet_raw or {},
+        "bochk_update_times": bochk_update_times,
+    })
+    payload.setdefault("custom_rows", [])
+    payload.setdefault("prime_rate_data", {})
+    try:
+        snapshot_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        logger.info("[RE] 已写入当日原始汇率快照: %s", snapshot_path.name)
+    except Exception as exc:
+        logger.warning("[RE] 写入当日原始汇率快照失败: %s (%s)", snapshot_path.name, exc)
+
+
+def _notify_fis_error(
+    date_str: str,
+    errors: list[str],
+    send_error_notify: bool,
+) -> None:
+    """FIS 标准汇率异常时打日志并按需发企业微信通知。"""
+    logger.error("[RE] FIS 标准汇率生成异常，未上传: %d 条错误", len(errors))
+    for idx, e in enumerate(errors, start=1):
+        logger.error("[RE] 错误 %d/%d: %s", idx, len(errors), e)
+    if send_error_notify:
+        error_lines = [f"【FIS 标准汇率异常 {date_str}】"]
+        error_lines += [f"  - {e}" for e in errors]
+        try:
+            send_error("\n".join(error_lines))
+        except Exception as exc:
+            logger.error("[RE] 企业微信错误通知发送失败: %s", exc)
+
+
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
@@ -1501,20 +1609,28 @@ def generate_fis_standard_fx_only(
     date_str: str | None = None,
     send_error_notify: bool = True,
     force: bool = False,
+    fresh: bool = False,
+    output_dir: str | None = None,
 ) -> dict:
-    """单独抓取 BOCHK 牌价，直接生成 FIS_Standard_FX_<YYYYMMDD>.xlsx 到共享盘。
+    """从当日快照的 BOCHK 原始牌价生成 FIS_Standard_FX_<YYYYMMDD>.xlsx 到共享盘。
 
-    文件内容在内存中生成，不落本地 temp，也不写自定义汇率表 / 快照 / 截图 /
-    PDF 原件，不发邮件。上传到两个 SMB（远端均为 <目录>/<文件名>）：
-    FIS 专用（后缀 _FIS 配置）与默认 SMB（与 HKEx 印花税汇率 FXRATE 同路径）。
-    两个共享盘各自独立处理：已存在同名文件即跳过（除非 force），一个失败不
-    影响另一个，失败目标各自记入 errors 并按需发企业微信通知；有关键数据异常
-    时不上传，交给调用方以退出码 1 结束。
+    默认（fresh=False）不抓 BOCHK，直接从 temp/custom_snapshot_<YYYYMMDD>.json
+    读取四类原始牌价，在内存中按模板生成表格并上传两个 SMB（远端均为
+    <目录>/<文件名>）：FIS 专用（后缀 _FIS 配置）与默认 SMB（与 HKEx 印花税
+    汇率 FXRATE 同路径）。快照不存在或缺少原始牌价时报错，不回退抓取、不上传。
+
+    fresh=True 才去 BOCHK 抓取四类原始牌价，并把 raw 写回当日快照供后续默认
+    运行复用。文件内容始终在内存中生成，不落本地 FIS xlsx，不写自定义汇率表 /
+    截图 / PDF 原件，不发邮件。两个共享盘各自独立处理：已存在同名文件即跳过
+    （除非 force），一个失败不影响另一个；有关键数据异常时不上传，交给调用方
+    以退出码 1 结束。
 
     Args:
         date_str: YYYYMMDD 格式日期，None 表示今天
         send_error_notify: 出错时是否发送企业微信通知，默认 True
         force: True 时覆盖共享盘同名文件
+        fresh: True 时才抓 BOCHK 并写回快照；默认从当日快照读取 raw
+        output_dir: 快照输出目录，默认 ./temp
 
     Returns:
         含 fis_standard_fx_path（成功/跳过的远端路径列表）/ fis_standard_fx_rows
@@ -1524,13 +1640,35 @@ def generate_fis_standard_fx_only(
     if date_str is None:
         date_str = dt.date.today().strftime("%Y%m%d")
 
-    logger.info("[RE] 单独生成 FIS 标准汇率到共享盘, date=%s", date_str)
+    logger.info(
+        "[RE] 单独生成 FIS 标准汇率到共享盘, date=%s, fresh=%s", date_str, fresh,
+    )
 
     errors: list[str] = []
-    (
-        bochk_hkd_raw, bochk_usd_raw, bochk_fx_raw,
-        bochk_ratesheet_raw, _bochk_update_times,
-    ) = _fetch_bochk_raw_bundle(date_str, errors)
+    out_dir = Path(output_dir) if output_dir else Path.cwd() / "temp"
+
+    if fresh:
+        (
+            bochk_hkd_raw, bochk_usd_raw, bochk_fx_raw,
+            bochk_ratesheet_raw, bochk_update_times,
+        ) = _fetch_bochk_raw_bundle(date_str, errors)
+    else:
+        try:
+            (
+                bochk_hkd_raw, bochk_usd_raw, bochk_fx_raw,
+                bochk_ratesheet_raw, bochk_update_times,
+            ) = _load_raw_bundle_from_snapshot(out_dir, date_str)
+        except RuntimeError as exc:
+            _notify_fis_error(date_str, [str(exc)], send_error_notify)
+            return {
+                "fis_standard_fx_path": None,
+                "fis_standard_fx_rows": [],
+                "errors": [str(exc)],
+            }
+        logger.info(
+            "[RE] 从当日快照读取原始牌价: %s",
+            _snapshot_path(out_dir, date_str).name,
+        )
 
     fis_rows = _compute_fis_standard_rows(
         bochk_hkd_raw, bochk_usd_raw, bochk_fx_raw, bochk_ratesheet_raw,
@@ -1547,21 +1685,18 @@ def generate_fis_standard_fx_only(
         logger.warning("[RE] %s", msg)
 
     if errors:
-        logger.error("[RE] FIS 标准汇率抓取异常，未生成文件: %d 条错误", len(errors))
-        for idx, e in enumerate(errors, start=1):
-            logger.error("[RE] 错误 %d/%d: %s", idx, len(errors), e)
-        if send_error_notify:
-            error_lines = [f"【FIS 标准汇率异常 {date_str}】"]
-            error_lines += [f"  - {e}" for e in errors]
-            try:
-                send_error("\n".join(error_lines))
-            except Exception as exc:
-                logger.error("[RE] 企业微信错误通知发送失败: %s", exc)
+        _notify_fis_error(date_str, errors, send_error_notify)
         return {
             "fis_standard_fx_path": None,
             "fis_standard_fx_rows": fis_rows,
             "errors": errors,
         }
+
+    if fresh:
+        _save_raw_bundle_to_snapshot(
+            out_dir, date_str, bochk_hkd_raw, bochk_usd_raw,
+            bochk_fx_raw, bochk_ratesheet_raw, bochk_update_times,
+        )
 
     from smb_upload import upload_fis_bytes
 

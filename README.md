@@ -28,20 +28,24 @@ uv run fxmail --sftp-tree           # 只列出 SFTP 根目录第一层后退出
 uv run fxmail --sftp-tree 20261009 --sftp-depth 2
 uv run baserate-update              # 单独更新利率 → 上传 SFTP → 每次发完成播报
 uv run baserate-update -d 20261009 --force  # 指定日期、强制生成并上传
-uv run fis-standard-fx              # 单独抓 BOCHK 上传 FIS_Standard_FX_yyyymmdd.xlsx 到共享盘
+uv run fis-standard-fx              # 从 temp 快照原始牌价生成 FIS 表并上传共享盘
+uv run fis-standard-fx --fresh      # 先抓 BOCHK 写回当日快照，再生成 FIS 表并上传
 uv run fis-standard-fx -d 20261009 --force  # 指定日期、覆盖共享盘同名文件
 ```
 
 ## 单独生成 FIS 标准汇率表（uv run fis-standard-fx）
 
-独立命令，只抓 BOCHK 牌价，在内存中按 `templates/FIS_Standard_FX.xlsx` 格式生成
-`FIS_Standard_FX_<YYYYMMDD>.xlsx`（不落本地 temp），上传到**两个 SMB**（远端均不按
-日期分层，固定为 `<目录>/<文件名>`）：
+独立命令，默认**不抓 BOCHK**，从 `temp/custom_snapshot_<YYYYMMDD>.json` 读取当日
+BOCHK 四类原始牌价（由 `fxmail` 默认流程或 `fis-standard-fx --fresh` 写入），在内存
+中按 `templates/FIS_Standard_FX.xlsx` 格式生成 `FIS_Standard_FX_<YYYYMMDD>.xlsx`
+（不落本地 FIS xlsx），上传到**两个 SMB**（远端均不按日期分层，固定为
+`<目录>/<文件名>`）。快照不存在或缺少原始牌价时直接报错，不回退抓取、不上传；
+加 `--fresh` 才去 BOCHK 抓取并把四类原始牌价写回当日快照供后续默认运行复用：
   1. FIS 专用 SMB（后缀 `_FIS` 凭据）：`<SMB_REMOTE_DIR_FIS>/<文件名>`；
   2. 默认 SMB（无后缀 `SMB_*`）：`<SMB_REMOTE_DIR>/<文件名>`，即与 HKEx 印花税汇率
      FXRATE 相同的路径。
 
-不写自定义汇率表 / 快照 / 截图 / PDF 原件，不发邮件。表格按
+不写自定义汇率表 / 截图 / PDF 原件，不发邮件（仅 `--fresh` 更新当日快照中的原始牌价）。表格按
 `From Ccy / To Ccy / Rate`：每个 `RATE_PAIRS` 币对正向用 BOCHK 客户卖出价 (Bid/F)、
 不加任何 markup/markdown，并紧跟一条反向行（如 `HKD/USD = 1 / 客户买入价(Ask/H)`，
 四舍五入保留 5 位小数）。FIS 专用凭据在 `.env` 中用后缀 `_FIS` 配置：
@@ -51,7 +55,7 @@ uv run fis-standard-fx -d 20261009 --force  # 指定日期、覆盖共享盘同�
 两个目标分开独立处理：远端已存在同名文件即跳过、不覆盖（仅 `--force` 时覆盖），
 一个目标失败不影响另一个，各自单独报错并以退出码 1 结束（成功的目标照常上传，
 失败目标发企业微信通知，`--no-wechat` 关闭）。有关键数据异常时不上传。支持
-`--date`/`-d`、`--force`、`--no-wechat`、`--log-level`、`--log-dir`。
+`--date`/`-d`、`--fresh`、`--force`、`--no-wechat`、`--log-level`、`--log-dir`。
 
 默认流程 `uv run fxmail` 也会生成同一 FIS 标准汇率表并上传到上述两个 SMB（已存在
 则跳过，`--force` 覆盖）；FIS 上传失败单独报错告警，不阻断 BOCHK 汇率主流程上传与发邮件。
