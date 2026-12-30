@@ -23,6 +23,7 @@ uv run fxmail                       # 默认流程（见「默认流程」）
 uv run fxmail --date 20260930       # 默认流程，指定日期
 uv run fxmail --upload-smb 20260930 # 只上传 SMB，不发邮件
 uv run fxmail --no-reuse            # 忽略当日缓存，强制重新抓取 BOCHK
+uv run fxmail --resend-mail         # 复用当日缓存，跳过全部上传，只重发 BOC 汇率邮件
 uv run fxmail --log-level DEBUG     # 排障：输出调试级别日志
 uv run fxmail --sftp-tree           # 只列出 SFTP 根目录第一层后退出（不发邮件）
 uv run fxmail --sftp-tree 20261009 --sftp-depth 2
@@ -137,6 +138,10 @@ uv run fxmail --sftp-tree /FX_Rates --sftp-depth 2   # 需要更深层时显式�
 2. **已配置 SMB**：把当天已抓取的汇率 Excel 上传到 `<SMB_REMOTE_DIR>/<YYYY>/<YYYYMMDD>/`，**远端已存在同大小同名文件时跳过，不重复上传**（`--force` 时强制覆盖）；大小不一致才重新上传；
 3. **按「没有上传过的才发邮件」发邮件**：自定义汇率**上传后就发一封邮件给 `BOC_RECIEVER`**（抄送 `BOC_CC`），附件为自定义汇率 xlsx、BOCHK 截图与汇率表 PDF，并把 xlsx 发往 SFTP；**已经上传过（本轮跳过）就不发**；
 4. **未配置 SMB**：只在本地生成 Excel，不上传；此时本地文件按「未上传过」处理，照常发邮件。
+
+每次给 `BOC_RECIEVER` 发完汇率邮件后，会从 Graph 已发送邮件取回该邮件原件，保存为 `汇率报告_<YYYYMMDD>.eml` 上传到 MO 共享盘的 `SMB_REMOTE_DIR_MO`（覆盖同名文件，保证是最新一封；取回或上传失败会记日志、发企业微信告警并以退出码 1 结束，不做静默兜底）。
+
+只想重发邮件时用 `uv run fxmail --resend-mail`：复用当日快照 / Excel / 截图 / PDF，跳过 SMB 自定义汇率、FIS/MO 共享盘与 SFTP 上传，直接给 `BOC_RECIEVER` 重发汇率邮件并照常备份 .eml 到 MO（同日可重复执行，不影响 SFTP 下游）。要求当日已有快照与自定义汇率文件（即已正常跑过一次），且与 `--force` / `--no-reuse` 互斥，否则报错退出码 1。
 
 任一文件上传失败都会记日志、发企业微信通知并以退出码 1 结束，不做静默兜底；BOCHK 等关键数据异常时不上传、不发汇率邮件（给 `BOC_RECIEVER` 发错误报告），退出码 1。
 

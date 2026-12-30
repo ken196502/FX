@@ -98,9 +98,9 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
 from log_setup import get_logger, log_file_path, setup_logging
-from ms_mail import send_mail
+from ms_mail import fetch_sent_eml, send_mail
 from sc_infra import send_error, send_finish
-from smb_upload import smb_enabled
+from smb_upload import smb_enabled, upload_mo_bytes
 from smb_upload import upload_rate_file as upload_rate_file_to_smb
 from sftp_upload import (
     DEFAULT_TREE_DEPTH,
@@ -645,6 +645,24 @@ def _send_rate_mail(
     return True
 
 
+def _backup_sent_eml_to_mo(subject: str, sent_at: dt.datetime, date_str: str) -> str:
+    """把刚发出的汇率邮件原件 .eml 备份到 MO 共享盘的 SMB_REMOTE_DIR_MO。
+
+    Args:
+        subject: 邮件主题（用于从 SentItems 定位刚发出的邮件）
+        sent_at: 发送时刻（UTC）
+        date_str: 目标日期 YYYYMMDD，用于 .eml 文件名
+
+    Returns:
+        实际写入的 MO 远端路径
+    """
+    eml_bytes = fetch_sent_eml(subject, sent_after=sent_at)
+    filename = f"汇率报告_{date_str}.eml"
+    remote_path = upload_mo_bytes(eml_bytes, filename, force=True)
+    logger.info("[FX] 已备份已发送邮件 .eml 到 MO: %s (%d 字节)", remote_path, len(eml_bytes))
+    return remote_path
+
+
 def _cleanup_old_screenshots(date_str: str) -> None:
     """删除历史日期的 BOCHK 页面截图。
 
@@ -1051,6 +1069,12 @@ def main() -> None:
         help="强制重新抓取 BOCHK（等同 --no-reuse，获取时间刷新），"
              "并覆盖 SMB / SFTP 上已存在的同名文件（默认已存在则跳过）",
     )
+    parser.add_argument(
+        "--resend-mail",
+        action="store_true",
+        help="复用当日缓存，跳过 SMB / FIS / MO / SFTP 全部上传，只重发 BOC 汇率邮件；"
+             "需当日已正常跑过一次（有快照与自定义汇率文件），与 --force/--no-reuse 互斥",
+    )
     args = parser.parse_args()
 
     # 按命令行参数重新初始化日志（模块导入时已用默认配置过一次）
@@ -1114,17 +1138,21 @@ def _run_default_flow(args: argparse.Namespace, date_str: str) -> int:
       - 已配置 SMB 时上传到 <SMB_REMOTE_DIR>/<YYYY>/<YYYYMMDD>/，远端
         已存在同大小同名文件时跳过；
       - BOC_RECIEVER：自定义汇率本次新上传过才发邮件（附件含 xlsx、
-        截图与 PDF），并把 xlsx 发往 SFTP；
-      - 未配置 SMB 时无从判断是否上传过，本地文件按「未上传过」处理。
+        截图与 PDF），发完把该邮件原件 .eml 备份到 MO 共享盘的
+        SMB_REMOTE_DIR_MO，并把 xlsx 发往 SFTP；
+      - 未配置 SMB 时无从判断是否上传过，本地文件按「未上传过」处理；
+      - --resend-mail：复用当日缓存，跳过 SMB / FIS / MO / SFTP 全部上传，
+        强制重发邮件给 BOC_RECIEVER（无当日缓存或与 force/no-reuse 同用则报错）。
 
     Args:
-        args: 命令行参数命名空间（用 no_wechat / no_reuse / force）
+        args: 命令行参数命名空间（用 no_wechat / no_reuse / force / resend_mail）
         date_str: 目标日期 YYYYMMDD
 
     Returns:
         进程退出码：0 成功，1 失败
     """
     started_at = dt.datetime.now()
+    resend_mail = getattr(args, "resend_mail", False)
 
     # 0. 先清理历史日期的截图/PDF（当日文件需保留供同日复用）
     _cleanup_old_screenshots(date_str)
@@ -1138,6 +1166,29 @@ def _run_default_flow(args: argparse.Namespace, date_str: str) -> int:
             "[FX] 配置了 BOC_CC 但没有 BOC_RECIEVER/BOC_RECEIVER，"
             "汇率邮件不会发出，抄送 %s 不生效", ", ".join(boc_cc),
         )
+
+    if resend_mail:
+        if args.no_reuse or getattr(args, "force", False):
+            logger.error("[FX] --resend-mail 与 --force/--no-reuse 互斥")
+            print("错误: --resend-mail 不能与 --force/--no-reuse 同时使用", file=sys.stderr)
+            return 1
+        if not boc_recipients:
+            logger.error("[FX] --resend-mail 但未配置 BOC_RECIEVER，无法重发邮件")
+            print("错误: 未配置 BOC_RECIEVER，无法重发邮件", file=sys.stderr)
+            return 1
+        snapshot = _TEMP_DIR / f"custom_snapshot_{date_str}.json"
+        cached_custom = _TEMP_DIR / f"自定义汇率{date_str[2:]}.xlsx"
+        if not snapshot.exists() or not cached_custom.exists():
+            logger.error(
+                "[FX] --resend-mail 缺少当日缓存(快照=%s, 自定义汇率=%s)，"
+                "请先正常运行一次 uv run fxmail", snapshot, cached_custom,
+            )
+            print(
+                f"错误: {date_str} 缺少当日缓存，无法只重发邮件，"
+                "请先正常运行一次 uv run fxmail",
+                file=sys.stderr,
+            )
+            return 1
 
     logger.info(
         "===== FX 开始, date=%s, reuse=%s =====",
@@ -1153,6 +1204,7 @@ def _run_default_flow(args: argparse.Namespace, date_str: str) -> int:
             send_error_notify=not args.no_wechat,
             reuse_daily=not (args.no_reuse or getattr(args, "force", False)),
             fis_force=getattr(args, "force", False),
+            upload_fis=not resend_mail,
         )
     except Exception as exc:
         tb_text = traceback.format_exc()
@@ -1187,7 +1239,10 @@ def _run_default_flow(args: argparse.Namespace, date_str: str) -> int:
     local_files = [p for p in (custom_path,) if p]
     newly_uploaded: set[str] = set()
 
-    if not smb_enabled():
+    if resend_mail:
+        logger.info("[FX] --resend-mail：跳过 SMB 上传，直接重发邮件")
+        print("已跳过 SMB 上传（仅重发邮件）")
+    elif not smb_enabled():
         # 未配置 SMB：无从判断是否上传过，按「未上传过」处理
         newly_uploaded = {p.name for p in local_files}
         logger.info(
@@ -1226,10 +1281,10 @@ def _run_default_flow(args: argparse.Namespace, date_str: str) -> int:
                 )
                 print(f"已上传: {local_path} -> {remote_path}")
 
-    # 3. 发邮件：只有本轮新上传过自定义汇率才发
+    # 3. 发邮件：只有本轮新上传过自定义汇率才发（--resend-mail 强制重发）
     if boc_recipients:
         new_custom = bool(custom_path) and custom_path.name in newly_uploaded
-        if not new_custom:
+        if not new_custom and not resend_mail:
             logger.info(
                 "[FX] 自定义汇率本轮已上传过，不发邮件给 BOC_RECIEVER: %s",
                 ", ".join(boc_recipients),
@@ -1250,13 +1305,30 @@ def _run_default_flow(args: argparse.Namespace, date_str: str) -> int:
             attachments += [
                 s["path"] for s in (result.get("screenshots") or [])
             ]
+            sent_at = dt.datetime.now(dt.timezone.utc)
             _send_rate_mail(
                 boc_recipients, subject, html_body, attachments, cc=boc_cc,
             )
-            # 自定义汇率 Excel 同步放到 SFTP 的 YYYYMMDD 目录下
-            _upload_boc_excel_to_sftp(
-                custom_path, date_str, force=args.force,
-            )
+            try:
+                _backup_sent_eml_to_mo(subject, sent_at, date_str)
+            except Exception as exc:
+                logger.error("[FX] 备份已发送邮件 .eml 到 MO 失败: %s", exc)
+                if not args.no_wechat:
+                    try:
+                        send_error(
+                            f"【汇率导出异常 {date_str}】备份已发送邮件 .eml "
+                            f"到 MO 失败: {type(exc).__name__}: {exc}"
+                        )
+                    except Exception as we:
+                        logger.error("[FX] 企业微信错误通知发送失败: %s", we)
+                return 1
+            if resend_mail:
+                logger.info("[FX] --resend-mail：跳过 SFTP 同步，避免影响下游")
+            else:
+                # 自定义汇率 Excel 同步放到 SFTP 的 YYYYMMDD 目录下
+                _upload_boc_excel_to_sftp(
+                    custom_path, date_str, force=args.force,
+                )
     else:
         logger.info("[FX] 未配置收件人（BOC_RECIEVER），本次仅上传不发邮件")
 

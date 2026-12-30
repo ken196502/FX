@@ -688,3 +688,24 @@ def upload_fis_bytes(
             logger.error("[%s] FIS 上传失败: %s", label, exc)
             errors.append(f"{label}: {type(exc).__name__}: {exc}")
     return {"paths": remote_paths, "errors": errors}
+
+
+def upload_mo_bytes(content: bytes, filename: str, force: bool = True) -> str:
+    """把文件内容（如已发送邮件 .eml）上传到 MO 专用 SMB 的
+    <SMB_REMOTE_DIR_MO>/<filename>（缺省沿用 SMB_REMOTE_DIR）。
+
+    默认 force=True 覆盖同名文件，保证重发邮件后 MO 备份为最新一封；
+    配置缺失或上传失败时直接抛 RuntimeError，不做静默兜底。
+
+    Args:
+        content: 要写入的文件字节
+        filename: 远端文件名
+        force: True 时覆盖远端同名文件，默认 True
+
+    Returns:
+        实际写入的远端路径
+    """
+    return _upload_fis_bytes_to_tree(
+        content, filename, _mo_smb_remote_dir(), _open_mo_tree,
+        "SMB-MO", force=force,
+    )

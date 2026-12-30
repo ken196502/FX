@@ -22,6 +22,7 @@ ms_mail.py - 通过 Microsoft Graph API 发送邮件
 from __future__ import annotations
 
 import base64
+import datetime as dt
 from pathlib import Path
 
 from log_setup import get_logger
@@ -212,3 +213,107 @@ def send_mail(
 
     logger.info("[MS Mail] 邮件发送成功 (HTTP %s)", resp.status_code)
     return {"status": "ok", "status_code": resp.status_code}
+
+
+def fetch_sent_eml(
+    subject: str,
+    sent_after: dt.datetime | None = None,
+    mailbox: str | None = None,
+) -> bytes:
+    """从已发送邮件中取回刚发出邮件的 .eml 原件（RFC 822 MIME 字节）。
+
+    Graph 的 sendMail 只返回 202、不带 message id，因此按主题与发送时间
+    从 SentItems 倒序定位刚发出的那封，再用 /messages/{id}/$value 取 MIME 原文。
+    需要 Mail.Read 应用级权限（与 ms_graph 读取邮件一致），且 sendMail 时
+    saveToSentItems=True（当前已开启）。
+
+    Args:
+        subject: 邮件主题（精确匹配）
+        sent_after: 发送时刻（UTC）；只接受 sentDateTime 不早于此值减去 60 秒
+            容忍时钟偏差的邮件，避免取到当日更早的同主题邮件。None 表示不限
+        mailbox: 发件邮箱地址，None 则使用 MS_MAILBOX/SENDER
+
+    Returns:
+        .eml 原始字节内容
+
+    Raises:
+        RuntimeError: 未找到匹配的已发送邮件，或 .eml 内容异常/请求失败
+    """
+    import requests
+
+    token = get_access_token()
+    mbox = mailbox or MS_MAILBOX
+    if not mbox:
+        raise RuntimeError("未指定发件邮箱地址 (MS_MAILBOX/SENDER 未配置)")
+
+    headers = {"Authorization": f"Bearer {token}"}
+    list_url = f"{_GRAPH_BASE}/users/{mbox}/mailFolders/sentitems/messages"
+    params = {
+        "$select": "id,subject,sentDateTime",
+        "$orderby": "sentDateTime desc",
+        "$top": "20",
+    }
+    try:
+        resp = requests.get(list_url, headers=headers, params=params, timeout=30)
+    except Exception as exc:
+        raise RuntimeError(
+            f"查询已发送邮件异常 ({type(exc).__name__}: {exc})"
+        ) from exc
+    if not resp.ok:
+        raise RuntimeError(
+            f"查询已发送邮件失败: {resp.status_code} {resp.text[:500]}"
+        )
+
+    cutoff = None
+    if sent_after is not None:
+        if sent_after.tzinfo is None:
+            sent_after = sent_after.replace(tzinfo=dt.timezone.utc)
+        cutoff = sent_after - dt.timedelta(seconds=60)
+
+    message_id = None
+    for msg in resp.json().get("value", []):
+        if msg.get("subject") != subject:
+            continue
+        if cutoff is not None:
+            sent_str = msg.get("sentDateTime") or ""
+            try:
+                sent_dt = dt.datetime.fromisoformat(sent_str.replace("Z", "+00:00"))
+            except ValueError:
+                logger.warning("[MS Mail] 无法解析已发送时间: %s", sent_str)
+                continue
+            if sent_dt.tzinfo is None:
+                sent_dt = sent_dt.replace(tzinfo=dt.timezone.utc)
+            if sent_dt < cutoff:
+                continue
+        message_id = msg.get("id")
+        if message_id:
+            break
+    if not message_id:
+        raise RuntimeError(
+            f"未在 SentItems 中找到刚发送的邮件: subject={subject!r}, "
+            f"sent_after={sent_after}"
+        )
+
+    eml_url = f"{_GRAPH_BASE}/users/{mbox}/messages/{message_id}/$value"
+    try:
+        eml_resp = requests.get(eml_url, headers=headers, timeout=60)
+    except Exception as exc:
+        raise RuntimeError(
+            f"下载已发送邮件 .eml 异常 ({type(exc).__name__}: {exc})"
+        ) from exc
+    if not eml_resp.ok:
+        raise RuntimeError(
+            f"下载已发送邮件 .eml 失败: {eml_resp.status_code} "
+            f"{eml_resp.text[:500]}"
+        )
+    content = eml_resp.content
+    if not content or b"From:" not in content[:8192]:
+        raise RuntimeError(
+            f"已发送邮件 .eml 内容异常 (message_id={message_id}, "
+            f"{len(content or b'')} 字节)"
+        )
+    logger.info(
+        "[MS Mail] 取回已发送邮件 .eml: subject=%s, message_id=%s, %d 字节",
+        subject, message_id, len(content),
+    )
+    return content
