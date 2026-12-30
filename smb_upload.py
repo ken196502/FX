@@ -248,6 +248,74 @@ def _open_fis_tree():
         yield tree
 
 
+# ---------------------------------------------------------------------------
+# MO 备份专用 SMB 凭据（后缀 _MO，替代无后缀默认 SMB 作为 FIS 第二备份目标）
+# ---------------------------------------------------------------------------
+
+def _mo_smb_server() -> str:
+    return _env_first("SMB_SERVER_MO", "SMB_SERVER")
+
+
+def _mo_smb_user() -> str:
+    return _env("SMB_USERNAME_MO")
+
+
+def _mo_smb_pwd() -> str:
+    return _env("SMB_PASSWORD_MO")
+
+
+def _mo_smb_share() -> str:
+    return _env_first("SMB_SHARE_MO", "SMB_SHARE_M")
+
+
+def _mo_smb_remote_dir() -> str:
+    return _env_first("SMB_REMOTE_DIR_MO", "SMB_REMOTE_DIR")
+
+
+def mo_smb_enabled() -> bool:
+    """判断 .env 中是否配置了可用的 MO 专用 SMB。
+
+    服务器沿用 SMB_SERVER（可另设 SMB_SERVER_MO 覆盖），凭据/共享取后缀 _MO
+    的变量；远端目录缺省沿用 SMB_REMOTE_DIR（空表示共享根目录）。
+    """
+    return bool(
+        _mo_smb_server() and _mo_smb_user() and _mo_smb_pwd()
+        and _mo_smb_share()
+    )
+
+
+def _mo_smb_target() -> tuple[str, str]:
+    """解析 MO 专用 SMB 的 (server, share)，服务器默认沿用 SMB_SERVER。"""
+    server_raw = _mo_smb_server()
+    share = _mo_smb_share()
+    if not share:
+        raise RuntimeError("MO SMB 共享名未配置（SMB_SHARE_MO 为空）")
+    normalized = server_raw.replace("\\", "/").strip().strip("/")
+    parts = [p for p in normalized.split("/") if p]
+    if len(parts) >= 2:
+        return parts[0], parts[1]
+    if not parts:
+        raise RuntimeError("MO SMB 服务器未配置（SMB_SERVER 为空）")
+    return parts[0], share
+
+
+@contextmanager
+def _open_mo_tree():
+    """用 MO 专用凭据建立 SMB 连接并挂载共享，退出时自动断开。
+
+    Raises:
+        RuntimeError: MO SMB 配置不完整或连接失败
+    """
+    if not mo_smb_enabled():
+        raise RuntimeError(
+            "MO SMB 未配置（需要 SMB_SERVER、SMB_USERNAME_MO、"
+            "SMB_PASSWORD_MO、SMB_SHARE_MO）"
+        )
+    server, share = _mo_smb_target()
+    with _connect_tree(server, share, _mo_smb_user(), _mo_smb_pwd()) as tree:
+        yield tree
+
+
 def _is_not_found(exc: Exception) -> bool:
     """判断异常是否表示「远端对象不存在」。
 
@@ -563,7 +631,7 @@ def _upload_fis_bytes_to_tree(
     base = base_raw.replace("\\", "/").strip("/")
     if not base:
         raise RuntimeError(f"{label} 远端目录未配置")
-    remote_path = f"{base}/{filename}"
+    remote_path = f"{base}/{filename}" if base else filename
 
     with tree_cm() as tree:
         remote_size = _open_file_stat(tree, remote_path, directory=False)
@@ -589,7 +657,8 @@ def upload_fis_bytes(
 
     两个目标（远端均不按日期分层，固定为 <目录>/<filename>）：
       1. FIS 专用：<SMB_REMOTE_DIR_FIS>/<filename>（后缀 _FIS 凭据）
-      2. 默认 SMB：<SMB_REMOTE_DIR>/<filename>（与 HKEx 印花税汇率 FXRATE 同路径）
+      2. MO 备份：<SMB_REMOTE_DIR_MO>/<filename>（后缀 _MO 凭据，远端目录
+         缺省沿用 SMB_REMOTE_DIR；不再同步到无后缀默认 SMB）
 
     远端已存在同名文件即跳过，不覆盖；只有 force=True 才覆盖。
     两个目标完全独立处理：各自成功/跳过记入 paths，各自失败记入 errors，
@@ -605,7 +674,7 @@ def upload_fis_bytes(
     """
     targets = [
         ("SMB-FIS", _open_fis_tree, _fis_smb_remote_dir),
-        ("SMB-FXRATE", _open_tree, _smb_remote_dir),
+        ("SMB-MO", _open_mo_tree, _mo_smb_remote_dir),
     ]
     remote_paths: list[str] = []
     errors: list[str] = []

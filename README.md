@@ -42,16 +42,19 @@ BOCHK 四类原始牌价（由 `fxmail` 默认流程或 `fis-standard-fx --fresh
 `<目录>/<文件名>`）。快照不存在或缺少原始牌价时直接报错，不回退抓取、不上传；
 加 `--fresh` 才去 BOCHK 抓取并把四类原始牌价写回当日快照供后续默认运行复用：
   1. FIS 专用 SMB（后缀 `_FIS` 凭据）：`<SMB_REMOTE_DIR_FIS>/<文件名>`；
-  2. 默认 SMB（无后缀 `SMB_*`）：`<SMB_REMOTE_DIR>/<文件名>`，即与 HKEx 印花税汇率
-     FXRATE 相同的路径。
+  2. MO 备份 SMB（后缀 `_MO` 凭据）：`<SMB_REMOTE_DIR_MO>/<文件名>`，远端目录
+     缺省沿用 `SMB_REMOTE_DIR`；不再同步到无后缀默认 SMB。
 
 不写自定义汇率表 / 截图 / PDF 原件，不发邮件（仅 `--fresh` 更新当日快照中的原始牌价）。表格按
 `From Ccy / To Ccy / Rate`：每个 `RATE_PAIRS` 币对正向用 BOCHK 客户卖出价 (Bid/F)、
 不加任何 markup/markdown，并紧跟一条反向行（如 `HKD/USD = 1 / 客户买入价(Ask/H)`，
 四舍五入保留 5 位小数）。FIS 专用凭据在 `.env` 中用后缀 `_FIS` 配置：
 `SMB_USERNAME_FIS`、`SMB_PASSWORD_FIS`、`SMB_SHARE_FIS`、`SMB_REMOTE_DIR_FIS`，
-服务器沿用 `SMB_SERVER`（可另设 `SMB_SERVER_FIS` 覆盖）；第二个共享盘用默认
-`SMB_SERVER` / `SMB_SHARE` / `SMB_USERNAME` / `SMB_PASSWORD` / `SMB_REMOTE_DIR`。
+服务器沿用 `SMB_SERVER`（可另设 `SMB_SERVER_FIS` 覆盖）；MO 备份凭据用后缀 `_MO`
+配置：`SMB_USERNAME_MO`、`SMB_PASSWORD_MO`、`SMB_SHARE_MO`（兼容 `SMB_SHARE_M`），
+服务器沿用 `SMB_SERVER`（可另设 `SMB_SERVER_MO` 覆盖），远端目录可另设
+`SMB_REMOTE_DIR_MO`（缺省沿用 `SMB_REMOTE_DIR`）。无后缀 `SMB_*` 仍供默认流程
+的自定义汇率上传使用，但不再接收 FIS 文件。
 两个目标分开独立处理：远端已存在同名文件即跳过、不覆盖（仅 `--force` 时覆盖），
 一个目标失败不影响另一个，各自单独报错并以退出码 1 结束（成功的目标照常上传，
 失败目标发企业微信通知，`--no-wechat` 关闭）。有关键数据异常时不上传。支持
@@ -130,7 +133,7 @@ uv run fxmail --sftp-tree /FX_Rates --sftp-depth 2   # 需要更深层时显式�
 
 `uv run fxmail` 不带参数时执行（`--upload-smb YYYYMMDD` 是它的「只上传、不发邮件」版本）：
 
-1. **当天还没抓取过**（`temp/` 里没有当天 Excel）：抓取 **BOCHK 牌价及非主要货币汇率表 PDF**，先生成一份 `temp/FIS_Standard_FX_<YYYYMMDD>.xlsx`（按 `templates/FIS_Standard_FX.xlsx` 格式，`From Ccy / To Ccy / Rate`；每个 `RATE_PAIRS` 币对正向用 BOCHK 客户卖出价 (Bid/F)、不加任何 markup/markdown，并紧跟一条反向行如 `HKD/USD = 1 / 客户买入价(Ask/H)`（四舍五入保留 5 位小数）；同时上传到上述两个 SMB（两目标分开处理、已存在跳过），不随邮件发送），再生成自定义汇率 Excel。本流程**不抓港元最优惠利率、不生成 `base_rate`**（由 `baserate-update` 命令单独处理）；
+1. **当天还没抓取过**（`temp/` 里没有当天 Excel）：抓取 **BOCHK 牌价及非主要货币汇率表 PDF**，先生成一份 `temp/FIS_Standard_FX_<YYYYMMDD>.xlsx`（按 `templates/FIS_Standard_FX.xlsx` 格式，`From Ccy / To Ccy / Rate`；每个 `RATE_PAIRS` 币对正向用 BOCHK 客户卖出价 (Bid/F)、不加任何 markup/markdown，并紧跟一条反向行如 `HKD/USD = 1 / 客户买入价(Ask/H)`（四舍五入保留 5 位小数）；同时上传到上述 FIS 与 MO 两个 SMB（两目标分开处理、已存在跳过），不随邮件发送），再生成自定义汇率 Excel。本流程**不抓港元最优惠利率、不生成 `base_rate`**（由 `baserate-update` 命令单独处理）；
 2. **已配置 SMB**：把当天已抓取的汇率 Excel 上传到 `<SMB_REMOTE_DIR>/<YYYY>/<YYYYMMDD>/`，**远端已存在同大小同名文件时跳过，不重复上传**（`--force` 时强制覆盖）；大小不一致才重新上传；
 3. **按「没有上传过的才发邮件」发邮件**：自定义汇率**上传后就发一封邮件给 `BOC_RECIEVER`**（抄送 `BOC_CC`），附件为自定义汇率 xlsx、BOCHK 截图与汇率表 PDF，并把 xlsx 发往 SFTP；**已经上传过（本轮跳过）就不发**；
 4. **未配置 SMB**：只在本地生成 Excel，不上传；此时本地文件按「未上传过」处理，照常发邮件。
