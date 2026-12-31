@@ -219,6 +219,8 @@ def fetch_sent_eml(
     subject: str,
     sent_after: dt.datetime | None = None,
     mailbox: str | None = None,
+    max_wait: float = 90.0,
+    poll_interval: float = 3.0,
 ) -> bytes:
     """从已发送邮件中取回刚发出邮件的 .eml 原件（RFC 822 MIME 字节）。
 
@@ -227,18 +229,27 @@ def fetch_sent_eml(
     需要 Mail.Read 应用级权限（与 ms_graph 读取邮件一致），且 sendMail 时
     saveToSentItems=True（当前已开启）。
 
+    202 是异步受理，邮件落库到 SentItems 有延迟（通常数秒），因此按
+    poll_interval 轮询直到找到或超过 max_wait，既确认邮件确实已发出，
+    也避免立即查一次就报「未找到」。超时仍找不到则抛 RuntimeError，
+    不做静默兜底。
+
     Args:
         subject: 邮件主题（精确匹配）
         sent_after: 发送时刻（UTC）；只接受 sentDateTime 不早于此值减去 60 秒
             容忍时钟偏差的邮件，避免取到当日更早的同主题邮件。None 表示不限
         mailbox: 发件邮箱地址，None 则使用 MS_MAILBOX/SENDER
+        max_wait: 轮询等待上限（秒），默认 90
+        poll_interval: 每次轮询间隔（秒），默认 3
 
     Returns:
         .eml 原始字节内容
 
     Raises:
-        RuntimeError: 未找到匹配的已发送邮件，或 .eml 内容异常/请求失败
+        RuntimeError: 等待超时仍未找到匹配邮件，或 .eml 内容异常/请求失败
     """
+    import time
+
     import requests
 
     token = get_access_token()
@@ -253,16 +264,6 @@ def fetch_sent_eml(
         "$orderby": "sentDateTime desc",
         "$top": "20",
     }
-    try:
-        resp = requests.get(list_url, headers=headers, params=params, timeout=30)
-    except Exception as exc:
-        raise RuntimeError(
-            f"查询已发送邮件异常 ({type(exc).__name__}: {exc})"
-        ) from exc
-    if not resp.ok:
-        raise RuntimeError(
-            f"查询已发送邮件失败: {resp.status_code} {resp.text[:500]}"
-        )
 
     cutoff = None
     if sent_after is not None:
@@ -270,29 +271,60 @@ def fetch_sent_eml(
             sent_after = sent_after.replace(tzinfo=dt.timezone.utc)
         cutoff = sent_after - dt.timedelta(seconds=60)
 
+    started = time.monotonic()
+    attempt = 0
     message_id = None
-    for msg in resp.json().get("value", []):
-        if msg.get("subject") != subject:
-            continue
-        if cutoff is not None:
-            sent_str = msg.get("sentDateTime") or ""
-            try:
-                sent_dt = dt.datetime.fromisoformat(sent_str.replace("Z", "+00:00"))
-            except ValueError:
-                logger.warning("[MS Mail] 无法解析已发送时间: %s", sent_str)
+    while True:
+        attempt += 1
+        try:
+            resp = requests.get(list_url, headers=headers, params=params, timeout=30)
+        except Exception as exc:
+            raise RuntimeError(
+                f"查询已发送邮件异常 ({type(exc).__name__}: {exc})"
+            ) from exc
+        if not resp.ok:
+            raise RuntimeError(
+                f"查询已发送邮件失败: {resp.status_code} {resp.text[:500]}"
+            )
+
+        for msg in resp.json().get("value", []):
+            if msg.get("subject") != subject:
                 continue
-            if sent_dt.tzinfo is None:
-                sent_dt = sent_dt.replace(tzinfo=dt.timezone.utc)
-            if sent_dt < cutoff:
-                continue
-        message_id = msg.get("id")
+            if cutoff is not None:
+                sent_str = msg.get("sentDateTime") or ""
+                try:
+                    sent_dt = dt.datetime.fromisoformat(sent_str.replace("Z", "+00:00"))
+                except ValueError:
+                    logger.warning("[MS Mail] 无法解析已发送时间: %s", sent_str)
+                    continue
+                if sent_dt.tzinfo is None:
+                    sent_dt = sent_dt.replace(tzinfo=dt.timezone.utc)
+                if sent_dt < cutoff:
+                    continue
+            message_id = msg.get("id")
+            if message_id:
+                break
+
         if message_id:
+            logger.info(
+                "[MS Mail] 已在 SentItems 确认邮件已发送 (第 %d 次查询, 等待 %.1fs): subject=%s",
+                attempt, time.monotonic() - started, subject,
+            )
             break
-    if not message_id:
-        raise RuntimeError(
-            f"未在 SentItems 中找到刚发送的邮件: subject={subject!r}, "
-            f"sent_after={sent_after}"
+
+        elapsed = time.monotonic() - started
+        if elapsed >= max_wait:
+            raise RuntimeError(
+                f"未在 SentItems 中找到刚发送的邮件 (等待 {elapsed:.1f}s, "
+                f"查询 {attempt} 次): subject={subject!r}, sent_after={sent_after}"
+            )
+        wait = min(poll_interval, max_wait - elapsed)
+        logger.info(
+            "[MS Mail] SentItems 尚未出现刚发送邮件，%.1fs 后重试 "
+            "(第 %d 次, 已等待 %.1fs): subject=%s",
+            wait, attempt, elapsed, subject,
         )
+        time.sleep(wait)
 
     eml_url = f"{_GRAPH_BASE}/users/{mbox}/messages/{message_id}/$value"
     try:

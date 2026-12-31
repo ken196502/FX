@@ -1464,6 +1464,22 @@ def process_rate_export(
             bochk_hkd_raw, bochk_usd_raw, bochk_fx_raw, bochk_ratesheet_raw,
         )
 
+    # BOCHK 页面截图（作为邮件附件，供人工核对当时页面数字）
+    # 紧跟汇率抓取执行，保证截图与正文汇率取自同一时间点，
+    # 且不再拖到发邮件前才补截；当日已截过的页面直接复用，只对缺失的补截图
+    screenshots: list[dict] = []
+    if capture_screenshots:
+        screenshots = resolve_rate_page_shots(
+            date_str, out_dir, allow_reuse=reuse_daily,
+        )
+        logger.info(
+            "[RE] BOCHK 页面截图: %d 张 (%s)",
+            len(screenshots),
+            ", ".join(s["path"].name for s in screenshots) or "(无)",
+        )
+    else:
+        logger.info("[RE] 已禁用页面截图")
+
     # 复用当日快照时，PDF 附件文件可能被清理；只补抓 PDF 并核对牌价，
     # 与快照不一致则记错，不拿旧表格配新附件发送。
     if not ratesheet_pdf_path.exists():
@@ -1553,21 +1569,6 @@ def process_rate_export(
             bochk_update_times,
             bochk_ratesheet_raw=bochk_ratesheet_raw,
         )
-
-    # BOCHK 页面截图（作为邮件附件，供人工核对当时页面数字）
-    # 当日已截过的页面直接复用，只对缺失的补截图；截图失败只告警
-    screenshots: list[dict] = []
-    if capture_screenshots:
-        screenshots = resolve_rate_page_shots(
-            date_str, out_dir, allow_reuse=reuse_daily,
-        )
-        logger.info(
-            "[RE] BOCHK 页面截图: %d 张 (%s)",
-            len(screenshots),
-            ", ".join(s["path"].name for s in screenshots) or "(无)",
-        )
-    else:
-        logger.info("[RE] 已禁用页面截图")
 
     all_errors = list(errors) + [f"FIS 上传: {e}" for e in fis_upload_errors]
     if all_errors and send_error_notify:
